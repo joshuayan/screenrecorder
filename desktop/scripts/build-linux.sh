@@ -29,7 +29,7 @@ echo "🧪 运行 Rust 单元与集成测试…"
 cargo test --manifest-path src-tauri/Cargo.toml
 
 echo "🔨 构建 Linux 安装包（.deb / .AppImage）…"
-npx tauri build
+APPIMAGE_EXTRACT_AND_RUN=1 NO_STRIP=true npx tauri build
 
 echo ""
 echo "✅ 构建完成，产物位置："

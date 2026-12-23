@@ -300,7 +300,7 @@ fn open_linux_cpal_monitor(mixer: Arc<Mutex<AudioMixer>>, start_time: Instant) -
                     &device,
                     supported,
                     AudioSource::System,
-                    mixer,
+                    Arc::clone(&mixer),
                     start_time,
                 ) {
                     return Some(stream);
