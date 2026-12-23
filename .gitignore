@@ -3,3 +3,5 @@ build/
 .v2c/
 .video_agent/
 *.dmg
+desktop/src-tauri/target/
+desktop/node_modules/

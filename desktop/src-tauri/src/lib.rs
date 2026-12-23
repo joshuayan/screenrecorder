@@ -1,0 +1,691 @@
+mod audio_capture;
+mod audio_mixer;
+mod catalog;
+mod config;
+mod recorder;
+mod screenshot;
+
+use catalog::TargetCatalog;
+use config::{load_settings, output_dir, AppSettings};
+use recorder::{CaptureTarget, RecorderManager, RecordingSnapshot};
+use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
+use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem};
+use tauri::tray::TrayIconBuilder;
+use tauri::{
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindowBuilder,
+    WindowEvent,
+};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use tauri_plugin_opener::OpenerExt;
+
+struct AppState {
+    manager: Arc<Mutex<RecorderManager>>,
+    overlay_mode: Arc<Mutex<String>>, // "record" or "screenshot"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RegionPayload {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+fn emit_state(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let snapshot = {
+        let Ok(guard) = state.manager.lock() else {
+            return;
+        };
+        guard.snapshot()
+    };
+    let _ = app.emit("sr://state", snapshot);
+}
+
+fn start_capture_with_target(app: &AppHandle, target: CaptureTarget) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let app_for_stop = app.clone();
+    let on_auto_stop = Arc::new(move || {
+        trigger_stop_async(&app_for_stop);
+    });
+    let res = {
+        let Ok(mut guard) = state.manager.lock() else {
+            return Err("状态锁不可用".to_string());
+        };
+        guard.start(target, on_auto_stop)
+    };
+    emit_state(app);
+    res.map(|_| ())
+}
+
+fn trigger_stop_async(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let handle = {
+        let Ok(mut guard) = state.manager.lock() else {
+            return;
+        };
+        guard.begin_stop()
+    };
+    let Some(stop_handle) = handle else {
+        return;
+    };
+    emit_state(app);
+
+    let app_done = app.clone();
+    let manager = Arc::clone(&state.manager);
+    std::thread::spawn(move || {
+        let event = stop_handle.finish();
+        if let Ok(mut guard) = manager.lock() {
+            guard.complete_stop(&event);
+        }
+        if event.error.is_none() {
+            if let Some(path) = &event.path {
+                let _ = app_done
+                    .opener()
+                    .reveal_item_in_dir(path.to_string_lossy().as_ref());
+            }
+        }
+        emit_state(&app_done);
+    });
+}
+
+fn perform_screenshot(app: &AppHandle) -> Result<String, String> {
+    let state = app.state::<AppState>();
+    let (active_target, frame) = {
+        let Ok(guard) = state.manager.lock() else {
+            return Err("状态锁不可用".to_string());
+        };
+        (guard.active_target(), guard.snapshot_current_frame())
+    };
+
+    let path = if let Some(img) = frame {
+        screenshot::save_rgba_png(&img)?
+    } else if let Some(target) = active_target {
+        match target {
+            CaptureTarget::Fullscreen { monitor_id } => screenshot::capture_fullscreen(monitor_id)?,
+            CaptureTarget::Region {
+                x,
+                y,
+                width,
+                height,
+            } => screenshot::capture_region(x, y, width, height)?,
+            CaptureTarget::Window { window_id, .. }
+            | CaptureTarget::Application {
+                primary_window_id: window_id,
+                ..
+            } => screenshot::capture_window(window_id)?,
+        }
+    } else {
+        screenshot::capture_fullscreen(None)?
+    };
+
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.display().to_string());
+    if let Ok(mut guard) = state.manager.lock() {
+        guard.set_last_result(format!("✅ 已保存截图 {file_name}"));
+    }
+    emit_state(app);
+    Ok(file_name)
+}
+
+fn open_or_focus_picker(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("picker") {
+        let _ = win.show();
+        let _ = win.set_focus();
+        return;
+    }
+    if let Ok(win) =
+        WebviewWindowBuilder::new(app, "picker", WebviewUrl::App("picker.html".into()))
+            .title("选择要录制的应用或窗口")
+            .inner_size(560.0, 460.0)
+            .min_inner_size(460.0, 360.0)
+            .resizable(true)
+            .always_on_top(true)
+            .center()
+            .build()
+    {
+        let _ = win.set_focus();
+    }
+}
+
+fn open_overlay(app: &AppHandle, mode: &str) {
+    let state = app.state::<AppState>();
+    if let Ok(mut g) = state.overlay_mode.lock() {
+        *g = mode.to_string();
+    }
+    if let Some(existing) = app.get_webview_window("overlay") {
+        let _ = existing.close();
+    }
+    let (x, y, w, h) = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| {
+            let scale = m.scale_factor();
+            let pos = m.position().to_logical::<f64>(scale);
+            let size = m.size().to_logical::<f64>(scale);
+            (pos.x, pos.y, size.width, size.height)
+        })
+        .unwrap_or((0.0, 0.0, 1920.0, 1080.0));
+
+    if let Ok(win) =
+        WebviewWindowBuilder::new(app, "overlay", WebviewUrl::App("overlay.html".into()))
+            .title("框选区域")
+            .decorations(false)
+            .transparent(true)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(false)
+            .position(x, y)
+            .inner_size(w, h)
+            .build()
+    {
+        let _ = win.set_focus();
+    }
+}
+
+fn apply_window_mode(app: &AppHandle, mode: &str) {
+    let Some(win) = app.get_webview_window("main") else {
+        return;
+    };
+    if mode == "toolbar" {
+        let _ = win.set_decorations(false);
+        let _ = win.set_always_on_top(true);
+        let _ = win.set_size(LogicalSize::new(820.0, 52.0));
+        if let Ok(Some(monitor)) = win.current_monitor() {
+            let scale = monitor.scale_factor();
+            let mpos = monitor.position().to_logical::<f64>(scale);
+            let msize = monitor.size().to_logical::<f64>(scale);
+            let x = mpos.x + (msize.width - 820.0) / 2.0;
+            let y = mpos.y + 24.0;
+            let _ = win.set_position(LogicalPosition::new(x, y));
+        }
+    } else {
+        let _ = win.set_decorations(true);
+        let _ = win.set_always_on_top(true);
+        let _ = win.set_size(LogicalSize::new(440.0, 560.0));
+        let _ = win.center();
+    }
+}
+
+// MARK: - Tauri Commands
+
+#[tauri::command]
+fn get_state(app: AppHandle) -> RecordingSnapshot {
+    let state = app.state::<AppState>();
+    let guard = state.manager.lock().expect("state lock");
+    guard.snapshot()
+}
+
+#[tauri::command]
+fn update_settings(app: AppHandle, settings: AppSettings) -> RecordingSnapshot {
+    let state = app.state::<AppState>();
+    let snapshot = {
+        let mut guard = state.manager.lock().expect("state lock");
+        guard.update_settings(settings);
+        guard.snapshot()
+    };
+    emit_state(&app);
+    snapshot
+}
+
+#[tauri::command]
+fn set_volumes(app: AppHandle, mic: f32, system: f32) {
+    let state = app.state::<AppState>();
+    if let Ok(mut guard) = state.manager.lock() {
+        guard.set_volumes(mic, system);
+    }
+    emit_state(&app);
+}
+
+#[tauri::command]
+fn set_display_mode(app: AppHandle, mode: String) -> RecordingSnapshot {
+    let state = app.state::<AppState>();
+    let final_mode = {
+        let mut guard = state.manager.lock().expect("state lock");
+        guard.set_display_mode(&mode)
+    };
+    apply_window_mode(&app, &final_mode);
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+    emit_state(&app);
+    get_state(app)
+}
+
+#[tauri::command]
+fn minimize_to_tray(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.hide();
+    }
+}
+
+#[tauri::command]
+fn show_main_window(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+#[tauri::command]
+fn quit_app(app: AppHandle) {
+    let state = app.state::<AppState>();
+    let stop_handle = state
+        .manager
+        .lock()
+        .ok()
+        .and_then(|mut g| g.begin_stop());
+    if let Some(handle) = stop_handle {
+        std::thread::spawn(move || {
+            let _ = handle.finish();
+            app.exit(0);
+        });
+    } else {
+        app.exit(0);
+    }
+}
+
+#[tauri::command]
+fn open_output_folder(app: AppHandle) -> Result<(), String> {
+    let dir = output_dir();
+    app.opener()
+        .open_path(dir.to_string_lossy().as_ref(), None::<&str>)
+        .map_err(|e| format!("打开目录失败：{e}"))
+}
+
+#[tauri::command]
+fn list_targets() -> Result<TargetCatalog, String> {
+    catalog::list_targets()
+}
+
+#[tauri::command]
+fn open_app_picker(app: AppHandle) {
+    open_or_focus_picker(&app);
+}
+
+#[tauri::command]
+fn open_region_overlay(app: AppHandle, mode: String) {
+    open_overlay(&app, &mode);
+}
+
+#[tauri::command]
+fn get_overlay_mode(app: AppHandle) -> String {
+    let state = app.state::<AppState>();
+    state
+        .overlay_mode
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| "record".to_string())
+}
+
+#[tauri::command]
+fn confirm_region_selection(app: AppHandle, region: Option<RegionPayload>) -> Result<(), String> {
+    if let Some(win) = app.get_webview_window("overlay") {
+        let _ = win.close();
+    }
+    let Some(r) = region else {
+        return Ok(());
+    };
+    if r.width < 8 || r.height < 8 {
+        return Ok(());
+    }
+    let mode = {
+        let state = app.state::<AppState>();
+        state
+            .overlay_mode
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "record".to_string())
+    };
+    // Brief delay so the translucent overlay is fully dismissed before capture
+    let app_clone = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(220));
+        if mode == "screenshot" {
+            match screenshot::capture_region(r.x, r.y, r.width, r.height) {
+                Ok(path) => {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let state = app_clone.state::<AppState>();
+                    if let Ok(mut g) = state.manager.lock() {
+                        g.set_last_result(format!("✅ 已保存截图 {name}"));
+                    };
+                }
+                Err(err) => {
+                    let state = app_clone.state::<AppState>();
+                    if let Ok(mut g) = state.manager.lock() {
+                        g.set_last_result(format!("❌ {err}"));
+                    };
+                }
+            }
+            emit_state(&app_clone);
+        } else {
+            let _ = start_capture_with_target(
+                &app_clone,
+                CaptureTarget::Region {
+                    x: r.x,
+                    y: r.y,
+                    width: r.width,
+                    height: r.height,
+                },
+            );
+        }
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn start_fullscreen(app: AppHandle) -> Result<(), String> {
+    start_capture_with_target(&app, CaptureTarget::Fullscreen { monitor_id: None })
+}
+
+#[tauri::command]
+fn start_window(
+    app: AppHandle,
+    window_id: u32,
+    app_name: String,
+    title: String,
+) -> Result<(), String> {
+    if let Some(picker) = app.get_webview_window("picker") {
+        let _ = picker.close();
+    }
+    start_capture_with_target(
+        &app,
+        CaptureTarget::Window {
+            window_id,
+            app_name,
+            title,
+        },
+    )
+}
+
+#[tauri::command]
+fn start_application(
+    app: AppHandle,
+    pid: u32,
+    primary_window_id: u32,
+    app_name: String,
+) -> Result<(), String> {
+    if let Some(picker) = app.get_webview_window("picker") {
+        let _ = picker.close();
+    }
+    start_capture_with_target(
+        &app,
+        CaptureTarget::Application {
+            pid,
+            primary_window_id,
+            app_name,
+        },
+    )
+}
+
+#[tauri::command]
+fn stop_recording(app: AppHandle) {
+    trigger_stop_async(&app);
+}
+
+#[tauri::command]
+fn take_screenshot(app: AppHandle) -> Result<String, String> {
+    perform_screenshot(&app)
+}
+
+#[tauri::command]
+fn toggle_mic(app: AppHandle) -> bool {
+    let state = app.state::<AppState>();
+    let val = state
+        .manager
+        .lock()
+        .map(|mut g| g.toggle_mic())
+        .unwrap_or(true);
+    emit_state(&app);
+    val
+}
+
+#[tauri::command]
+fn toggle_system_audio(app: AppHandle) -> bool {
+    let state = app.state::<AppState>();
+    let val = state
+        .manager
+        .lock()
+        .map(|mut g| g.toggle_system_audio())
+        .unwrap_or(true);
+    emit_state(&app);
+    val
+}
+
+#[tauri::command]
+fn toggle_cursor(app: AppHandle) -> bool {
+    let state = app.state::<AppState>();
+    let val = state
+        .manager
+        .lock()
+        .map(|mut g| g.toggle_cursor())
+        .unwrap_or(true);
+    emit_state(&app);
+    val
+}
+
+fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+    let start_full = MenuItemBuilder::with_id("full", "全屏录制 (Ctrl/Cmd+Shift+R)").build(app)?;
+    let start_region = MenuItemBuilder::with_id("region", "区域录制… (Ctrl/Cmd+Shift+A)").build(app)?;
+    let start_app = MenuItemBuilder::with_id("app", "应用录制… (Ctrl/Cmd+Shift+W)").build(app)?;
+    let stop = MenuItemBuilder::with_id("stop", "停止录制").build(app)?;
+    let shot = MenuItemBuilder::with_id("shot", "截图 (Ctrl/Cmd+Shift+S)").build(app)?;
+    let shot_region = MenuItemBuilder::with_id("shot_region", "区域截图… (Ctrl/Cmd+Shift+X)").build(app)?;
+    let toggle_mode = MenuItemBuilder::with_id("toggle_mode", "切换完整面板 / 单行工具栏").build(app)?;
+    let show = MenuItemBuilder::with_id("show", "显示主界面").build(app)?;
+    let folder = MenuItemBuilder::with_id("folder", "打开保存文件夹").build(app)?;
+    let quit = MenuItemBuilder::with_id("quit", "退出录屏工具").build(app)?;
+
+    let menu = MenuBuilder::new(app)
+        .item(&start_full)
+        .item(&start_region)
+        .item(&start_app)
+        .item(&stop)
+        .item(&PredefinedMenuItem::separator(app)?)
+        .item(&shot)
+        .item(&shot_region)
+        .item(&PredefinedMenuItem::separator(app)?)
+        .item(&show)
+        .item(&toggle_mode)
+        .item(&folder)
+        .item(&PredefinedMenuItem::separator(app)?)
+        .item(&quit)
+        .build()?;
+
+    let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?;
+    TrayIconBuilder::with_id("sr-tray")
+        .icon(icon)
+        .tooltip("ScreenRecorder 录屏工具")
+        .menu(&menu)
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "full" => {
+                let is_rec = app
+                    .state::<AppState>()
+                    .manager
+                    .lock()
+                    .map(|g| g.is_recording())
+                    .unwrap_or(false);
+                if is_rec {
+                    trigger_stop_async(app);
+                } else {
+                    let _ = start_capture_with_target(
+                        app,
+                        CaptureTarget::Fullscreen { monitor_id: None },
+                    );
+                }
+            }
+            "region" => open_overlay(app, "record"),
+            "app" => open_or_focus_picker(app),
+            "stop" => trigger_stop_async(app),
+            "shot" => {
+                let _ = perform_screenshot(app);
+            }
+            "shot_region" => open_overlay(app, "screenshot"),
+            "toggle_mode" => {
+                let state = app.state::<AppState>();
+                let next_mode = {
+                    let mut g = state.manager.lock().expect("state lock");
+                    let next = if g.settings().display_mode == "toolbar" {
+                        "panel"
+                    } else {
+                        "toolbar"
+                    };
+                    g.set_display_mode(next)
+                };
+                apply_window_mode(app, &next_mode);
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                }
+                emit_state(app);
+            }
+            "show" => {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                }
+            }
+            "folder" => {
+                let dir = output_dir();
+                let _ = app
+                    .opener()
+                    .open_path(dir.to_string_lossy().as_ref(), None::<&str>);
+            }
+            "quit" => quit_app(app.clone()),
+            _ => {}
+        })
+        .build(app)?;
+    Ok(())
+}
+
+fn setup_shortcuts(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    let mods = Modifiers::SUPER | Modifiers::SHIFT;
+    #[cfg(not(target_os = "macos"))]
+    let mods = Modifiers::CONTROL | Modifiers::SHIFT;
+
+    let shortcuts = [
+        (Shortcut::new(Some(mods), Code::KeyR), "full"),
+        (Shortcut::new(Some(mods), Code::KeyA), "region"),
+        (Shortcut::new(Some(mods), Code::KeyW), "app"),
+        (Shortcut::new(Some(mods), Code::KeyS), "shot"),
+        (Shortcut::new(Some(mods), Code::KeyX), "shot_region"),
+        (Shortcut::new(Some(mods), Code::KeyM), "mic"),
+    ];
+
+    for (shortcut, action) in shortcuts {
+        let _ = app
+            .global_shortcut()
+            .on_shortcut(shortcut, move |app, _shortcut, event| {
+                if event.state() != ShortcutState::Pressed {
+                    return;
+                }
+                let is_rec = app
+                    .state::<AppState>()
+                    .manager
+                    .lock()
+                    .map(|g| g.is_recording())
+                    .unwrap_or(false);
+                match action {
+                    "full" => {
+                        if is_rec {
+                            trigger_stop_async(app);
+                        } else {
+                            let _ = start_capture_with_target(
+                                app,
+                                CaptureTarget::Fullscreen { monitor_id: None },
+                            );
+                        }
+                    }
+                    "region" => {
+                        if is_rec {
+                            trigger_stop_async(app);
+                        } else {
+                            open_overlay(app, "record");
+                        }
+                    }
+                    "app" => {
+                        if is_rec {
+                            trigger_stop_async(app);
+                        } else {
+                            open_or_focus_picker(app);
+                        }
+                    }
+                    "shot" => {
+                        let _ = perform_screenshot(app);
+                    }
+                    "shot_region" => {
+                        if !is_rec {
+                            open_overlay(app, "screenshot");
+                        }
+                    }
+                    "mic" => {
+                        let _ = toggle_mic(app.clone());
+                    }
+                    _ => {}
+                }
+            });
+    }
+}
+
+pub fn run() {
+    let settings = load_settings();
+    let initial_mode = settings.display_mode.clone();
+    let state = AppState {
+        manager: Arc::new(Mutex::new(RecorderManager::new(settings))),
+        overlay_mode: Arc::new(Mutex::new("record".to_string())),
+    };
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .manage(state)
+        .invoke_handler(tauri::generate_handler![
+            get_state,
+            update_settings,
+            set_volumes,
+            set_display_mode,
+            minimize_to_tray,
+            show_main_window,
+            quit_app,
+            open_output_folder,
+            list_targets,
+            open_app_picker,
+            open_region_overlay,
+            get_overlay_mode,
+            confirm_region_selection,
+            start_fullscreen,
+            start_window,
+            start_application,
+            stop_recording,
+            take_screenshot,
+            toggle_mic,
+            toggle_system_audio,
+            toggle_cursor
+        ])
+        .setup(move |app| {
+            apply_window_mode(app.handle(), &initial_mode);
+            let _ = setup_tray(app.handle());
+            setup_shortcuts(app.handle());
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Closing the main window hides it to the system tray instead of killing active capture
+            if window.label() == "main" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running ScreenRecorder desktop app");
+}

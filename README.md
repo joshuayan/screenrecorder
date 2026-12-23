@@ -124,6 +124,12 @@ Resources/Info.plist      应用描述与隐私权限文案
 build.sh / dist.sh / test.sh  构建 / 打包 DMG / 构建+自检
 ```
 
+## Windows 与 Linux 版本
+
+仓库 `desktop/` 目录提供基于 **Rust + Tauri v2 + 原生采集（`xcap` / `cpal` / `FFmpeg`）** 的 Windows 与 Linux 跨平台版本（支持全屏/区域/应用窗口录制、完整面板与单行悬浮工具栏、系统托盘、实时双路混音、鼠标轨迹开关、全局快捷键与截图），并通过 GitHub Actions 自动构建 `.exe` / `.msi` / `.deb` / `.AppImage` 安装包。
+
+详见 [desktop/README.md](desktop/README.md) 与 [.github/workflows/build-desktop.yml](.github/workflows/build-desktop.yml)。
+
 ## 已知边界
 
 - 输出为 `.mov`（macOS 原生播放；如需 mp4 可用 `ffmpeg -i in.mov -c copy out.mp4`）。
