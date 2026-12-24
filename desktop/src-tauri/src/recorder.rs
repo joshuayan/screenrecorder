@@ -1,6 +1,9 @@
-use crate::audio_capture::{probe_audio, AudioCaptureSession};
+use crate::audio_capture::{probe_audio, AudioCaptureSession, AudioInputDevice};
 use crate::audio_mixer::{AudioMixer, MixerGains, CHANNEL_COUNT, SAMPLE_RATE};
-use crate::config::{compute_even_dimensions, sanitized_file_prefix, unique_output_path, AppSettings};
+use crate::config::{
+    compute_even_dimensions, default_output_dir, resolve_output_dir, sanitized_file_prefix,
+    unique_output_path_for, AppSettings, OutputKind,
+};
 use image::imageops::FilterType;
 use image::{Rgba, RgbaImage};
 use serde::Serialize;
@@ -42,6 +45,9 @@ pub enum CaptureTarget {
         primary_window_id: u32,
         app_name: String,
     },
+    AudioOnly {
+        device_name: String,
+    },
 }
 
 impl CaptureTarget {
@@ -59,6 +65,13 @@ impl CaptureTarget {
                 }
             }
             CaptureTarget::Application { app_name, .. } => format!("{app_name}（主窗口）"),
+            CaptureTarget::AudioOnly { device_name } => {
+                if device_name.is_empty() {
+                    "仅录音（系统声音）".to_string()
+                } else {
+                    format!("仅录音（{device_name}）")
+                }
+            }
         }
     }
 
@@ -68,6 +81,7 @@ impl CaptureTarget {
             CaptureTarget::Region { .. } => "区域".to_string(),
             CaptureTarget::Window { app_name, .. } => app_name.clone(),
             CaptureTarget::Application { app_name, .. } => app_name.clone(),
+            CaptureTarget::AudioOnly { .. } => "录音".to_string(),
         }
     }
 
@@ -76,6 +90,7 @@ impl CaptureTarget {
             CaptureTarget::Fullscreen { .. } | CaptureTarget::Region { .. } => "Screen".to_string(),
             CaptureTarget::Window { app_name, .. }
             | CaptureTarget::Application { app_name, .. } => sanitized_file_prefix(app_name),
+            CaptureTarget::AudioOnly { .. } => "Audio".to_string(),
         }
     }
 
@@ -104,6 +119,11 @@ pub struct RecordingSnapshot {
     pub mic_available: bool,
     pub mic_name: String,
     pub system_audio_supported: bool,
+    pub input_devices: Vec<AudioInputDevice>,
+    pub default_output_dir: String,
+    pub resolved_screenshot_dir: String,
+    pub resolved_video_dir: String,
+    pub resolved_audio_dir: String,
     pub settings: AppSettings,
 }
 
@@ -233,8 +253,43 @@ impl RecorderManager {
         self.settings.display_mode.clone()
     }
 
+    pub fn set_mic_device(&mut self, device: String) -> String {
+        if self.active.is_none() && !self.is_stopping {
+            self.settings.mic_device = device.trim().to_string();
+            crate::config::save_settings(&self.settings);
+        }
+        self.settings.mic_device.clone()
+    }
+
+    pub fn update_prompter(
+        &mut self,
+        text: String,
+        font_size: u32,
+        scroll_speed: u32,
+        opacity: f32,
+        auto_scroll: bool,
+    ) {
+        self.settings.prompter_text = text;
+        self.settings.prompter_font_size = font_size.clamp(14, 40);
+        self.settings.prompter_scroll_speed = scroll_speed.clamp(10, 120);
+        self.settings.prompter_opacity = opacity.clamp(0.45, 1.0);
+        self.settings.prompter_auto_scroll = auto_scroll;
+        crate::config::save_settings(&self.settings);
+    }
+
+    pub fn set_output_dirs(&mut self, screenshot_dir: String, video_dir: String, audio_dir: String) {
+        self.settings.screenshot_dir = screenshot_dir.trim().to_string();
+        self.settings.video_dir = video_dir.trim().to_string();
+        self.settings.audio_dir = audio_dir.trim().to_string();
+        crate::config::save_settings(&self.settings);
+    }
+
+    pub fn resolved_output_dir(&self, kind: OutputKind) -> PathBuf {
+        resolve_output_dir(&self.settings, kind)
+    }
+
     pub fn snapshot(&self) -> RecordingSnapshot {
-        let audio = probe_audio();
+        let audio = probe_audio(&self.settings.mic_device);
         let ffmpeg_available = self.ffmpeg_path.is_some();
         let audio_summary = match &self.active {
             Some(a) => a.audio_summary.clone(),
@@ -265,6 +320,17 @@ impl RecorderManager {
             mic_available: audio.mic_available,
             mic_name: audio.mic_name,
             system_audio_supported: audio.system_audio_supported,
+            input_devices: audio.input_devices,
+            default_output_dir: default_output_dir().to_string_lossy().to_string(),
+            resolved_screenshot_dir: resolve_output_dir(&self.settings, OutputKind::Screenshot)
+                .to_string_lossy()
+                .to_string(),
+            resolved_video_dir: resolve_output_dir(&self.settings, OutputKind::Video)
+                .to_string_lossy()
+                .to_string(),
+            resolved_audio_dir: resolve_output_dir(&self.settings, OutputKind::Audio)
+                .to_string_lossy()
+                .to_string(),
             settings: self.settings.clone(),
         }
     }
@@ -289,10 +355,20 @@ impl RecorderManager {
             .ok_or_else(ffmpeg_install_hint)?;
         self.ffmpeg_path = Some(ffmpeg.clone());
 
-        let audio_probe = probe_audio();
+        let audio_probe = probe_audio(&self.settings.mic_device);
+        let is_audio_only = matches!(target, CaptureTarget::AudioOnly { .. });
         let want_mic = self.settings.mic_wanted && audio_probe.mic_available;
         let want_sys = self.settings.system_audio_wanted && audio_probe.system_audio_supported;
         let use_audio = want_mic || want_sys;
+        if is_audio_only && !use_audio {
+            let msg = if !self.settings.mic_wanted && !self.settings.system_audio_wanted {
+                "请先开启「麦克风」或「系统声音」开关后再开始录音".to_string()
+            } else {
+                "未检测到可用录音设备，请连接麦克风或开启系统声音".to_string()
+            };
+            self.last_result = format!("❌ {msg}");
+            return Err(msg);
+        }
         let audio_summary = match (want_mic, want_sys) {
             (true, true) => "混音（麦克风+系统声）".to_string(),
             (true, false) => "仅麦克风".to_string(),
@@ -300,7 +376,16 @@ impl RecorderManager {
             (false, false) => "仅画面".to_string(),
         };
 
-        let output_path = unique_output_path(&target.file_prefix(), "mp4");
+        let output_path = unique_output_path_for(
+            &self.settings,
+            if is_audio_only {
+                OutputKind::Audio
+            } else {
+                OutputKind::Video
+            },
+            &target.file_prefix(),
+            if is_audio_only { "m4a" } else { "mp4" },
+        );
         let gains = MixerGains::new(self.settings.mic_volume, self.settings.system_audio_volume);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let last_frame = Arc::new(Mutex::new(None));
@@ -320,26 +405,47 @@ impl RecorderManager {
                 .port();
             let stop_audio = Arc::clone(&stop_flag);
             let gains_audio = gains.clone();
+            let mic_device_for_audio = if self.settings.mic_device.is_empty() {
+                None
+            } else {
+                Some(self.settings.mic_device.clone())
+            };
             let handle = std::thread::spawn(move || {
-                run_audio_pump(listener, gains_audio, stop_audio, want_mic, want_sys);
+                run_audio_pump(
+                    listener,
+                    gains_audio,
+                    stop_audio,
+                    want_mic,
+                    want_sys,
+                    mic_device_for_audio,
+                );
             });
             (Some(port), Some(handle))
         } else {
             (None, None)
         };
 
-        let start_result = start_video_pipeline(
-            &ffmpeg,
-            &target,
-            &output_path,
-            self.settings.show_cursor,
-            audio_port,
-            Arc::clone(&stop_flag),
-            Arc::clone(&last_frame),
-            Arc::clone(&stop_note),
-            Arc::clone(&ffmpeg_child),
-            on_auto_stop,
-        );
+        let start_result = if is_audio_only {
+            start_audio_only_pipeline(
+                &ffmpeg,
+                &output_path,
+                audio_port.expect("audio port exists for audio-only"),
+                Arc::clone(&ffmpeg_child),
+            )
+        } else {
+            start_video_pipeline(
+                &ffmpeg,
+                &target,
+                &output_path,
+                self.settings.show_cursor,
+                audio_port,
+                Arc::clone(&stop_flag),
+                Arc::clone(&last_frame),
+                Arc::clone(&stop_note),
+                Arc::clone(&ffmpeg_child),
+                on_auto_stop,
+            )
+        };
 
         let (uses_grab_stdin_quit, video_thread) = match start_result {
             Ok(pair) => pair,
@@ -377,7 +483,11 @@ impl RecorderManager {
     pub fn begin_stop(&mut self) -> Option<StopHandle> {
         let session = self.active.take()?;
         self.is_stopping = true;
-        self.last_result = "⏳ 正在保存录像…".to_string();
+        self.last_result = if matches!(session.target, CaptureTarget::AudioOnly { .. }) {
+            "⏳ 正在保存录音…".to_string()
+        } else {
+            "⏳ 正在保存录像…".to_string()
+        };
         session.stop_flag.store(true, Ordering::Relaxed);
         Some(StopHandle { session })
     }
@@ -478,6 +588,44 @@ impl StopHandle {
             }
         }
     }
+}
+
+fn start_audio_only_pipeline(
+    ffmpeg: &PathBuf,
+    output_path: &PathBuf,
+    audio_port: u16,
+    ffmpeg_child: Arc<Mutex<Option<Child>>>,
+) -> Result<(bool, Option<JoinHandle<()>>), String> {
+    let mut cmd = build_ffmpeg_base(ffmpeg);
+    cmd.args([
+        "-f",
+        "f32le",
+        "-ar",
+        &SAMPLE_RATE.to_string(),
+        "-ac",
+        &CHANNEL_COUNT.to_string(),
+        "-i",
+        &format!("tcp://127.0.0.1:{audio_port}"),
+        "-vn",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-movflags",
+        "+faststart",
+    ]);
+    cmd.arg(output_path);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 FFmpeg 录音失败：{e}"))?;
+    if let Ok(mut guard) = ffmpeg_child.lock() {
+        *guard = Some(child);
+    }
+    Ok((false, None))
 }
 
 fn start_video_pipeline(
@@ -732,6 +880,7 @@ fn resolve_pipe_dimensions(target: &CaptureTarget) -> Result<(u32, u32), String>
                 .ok_or_else(|| "目标窗口已关闭或不可访问".to_string())?;
             (win.width().unwrap_or(1280), win.height().unwrap_or(720))
         }
+        CaptureTarget::AudioOnly { .. } => return Err("纯音频模式无需视频尺寸".to_string()),
     };
     Ok(compute_even_dimensions(w, h, 4096))
 }
@@ -770,6 +919,7 @@ fn capture_target_frame(target: &CaptureTarget) -> Option<RgbaImage> {
             let win = windows.into_iter().find(|w| w.id().ok() == Some(*window_id))?;
             win.capture_image().ok()
         }
+        CaptureTarget::AudioOnly { .. } => None,
     }
 }
 
@@ -833,6 +983,7 @@ fn run_audio_pump(
     stop_flag: Arc<AtomicBool>,
     want_mic: bool,
     want_sys: bool,
+    mic_device: Option<String>,
 ) {
     // Wait up to 5s for FFmpeg to connect to the local PCM stream
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -853,7 +1004,13 @@ fn run_audio_pump(
 
     let start_time = Instant::now();
     let mixer = Arc::new(Mutex::new(AudioMixer::new(gains)));
-    let capture = AudioCaptureSession::start(Arc::clone(&mixer), start_time, want_mic, want_sys);
+    let capture = AudioCaptureSession::start(
+        Arc::clone(&mixer),
+        start_time,
+        want_mic,
+        want_sys,
+        mic_device.as_deref(),
+    );
 
     let mut byte_buf = Vec::<u8>::with_capacity(8192);
     while !stop_flag.load(Ordering::Relaxed) {
@@ -1015,6 +1172,75 @@ mod tests {
         );
         let meta = std::fs::metadata(&out_path).expect("output mp4 exists");
         assert!(meta.len() > 4096, "mp4 too small: {}", meta.len());
+        let _ = std::fs::remove_file(&out_path);
+    }
+
+    #[test]
+    fn ffmpeg_audio_only_m4a_end_to_end() {
+        let Some(ffmpeg) = find_ffmpeg() else {
+            eprintln!("skipping ffmpeg audio-only integration test: ffmpeg not found");
+            return;
+        };
+
+        let out_path = std::env::temp_dir().join("sr_desktop_audio_only_test.m4a");
+        let _ = std::fs::remove_file(&out_path);
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind audio tcp");
+        let port = listener.local_addr().unwrap().port();
+
+        let audio_thread = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept ffmpeg audio");
+            let gains = MixerGains::new(1.0, 0.85);
+            let mut mixer = AudioMixer::new(gains);
+            let mic_stereo: Vec<f32> = (0..48_000)
+                .flat_map(|i| {
+                    let s = (2.0 * PI * 440.0 * (i as f32) / 48_000.0).sin() * 0.4;
+                    [s, s]
+                })
+                .collect();
+            mixer.push_samples(AudioSource::Mic, 0.0, &mic_stereo);
+            let mixed = mixer.flush_remaining();
+            let mut bytes = Vec::with_capacity(mixed.len() * 4);
+            for s in mixed {
+                bytes.extend_from_slice(&s.to_le_bytes());
+            }
+            let _ = sock.write_all(&bytes);
+            let _ = sock.flush();
+        });
+
+        let mut cmd = build_ffmpeg_base(&ffmpeg);
+        cmd.args([
+            "-f",
+            "f32le",
+            "-ar",
+            &SAMPLE_RATE.to_string(),
+            "-ac",
+            &CHANNEL_COUNT.to_string(),
+            "-i",
+            &format!("tcp://127.0.0.1:{port}"),
+            "-vn",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+        ]);
+        cmd.arg(&out_path);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+
+        let child = cmd.spawn().expect("spawn ffmpeg audio-only");
+        let _ = audio_thread.join();
+        let output = child.wait_with_output().expect("wait ffmpeg audio-only");
+        assert!(
+            output.status.success(),
+            "ffmpeg audio-only failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let meta = std::fs::metadata(&out_path).expect("output m4a exists");
+        assert!(meta.len() > 4096, "m4a too small: {}", meta.len());
         let _ = std::fs::remove_file(&out_path);
     }
 }

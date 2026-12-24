@@ -3,7 +3,9 @@
 基于 **Rust + Tauri v2 + 原生采集（`xcap` / `cpal` / `FFmpeg`）** 实现的跨平台桌面录屏工具，功能与仓库根目录的 macOS 原生 Swift 版保持一致：
 
 - 全屏录制 / 区域框选录制 / 指定应用与窗口录制（`xcap` 独立窗口捕获）
-- 完整控制面板（`440 × 560`）与单行悬浮工具栏（`820 × 52`，可拖动）一键切换
+- 只录音模式（48kHz 立体声 192kbps AAC `.m4a`）与麦克风录音设备选择（断连自动回退系统默认）
+- 悬浮提示稿（提词器）：支持编辑、导入 `.txt` / `.md`、随录音自动滚动、字号/速度/透明度调节
+- 完整控制面板（`440 × 668`）与单行悬浮工具栏（`930 × 52`，可拖动）一键切换
 - 最小化到系统托盘（关闭主窗口自动隐藏到托盘，托盘菜单提供全部操作与安全退出）
 - 实时双路混音：
   - **麦克风**：`cpal` 跨平台采集
@@ -11,8 +13,8 @@
   - **混音引擎**：48kHz 立体声重采样、60ms 滑动时间窗对齐、软限幅防破音、录制中实时调节两路音量
 - 鼠标轨迹开关（Windows `gdigrab -draw_mouse` / Linux `x11grab -draw_mouse`）
 - 录制中截图 / 空闲全屏与区域截图
-- 全局快捷键（Windows/Linux：`Ctrl+Shift+R/A/W/S/X/M`；macOS：`Cmd+Shift+R/A/W/S/X/M`）
-- 输出目录：`~/Videos/ScreenRecorder/`（录像 H.264/AAC `.mp4`，截图 `.png`）
+- 全局快捷键（Windows/Linux：`Ctrl+Shift+R/A/W/U/P/S/X/M`；macOS：`Cmd+Shift+R/A/W/U/P/S/X/M`）
+- 输出目录：默认 `~/Videos/ScreenRecorder/`，可在「目录设置」中分别为**截图**（`.png`）、**视频**（`.mp4`）、**音频**（`.m4a`）自定义保存文件夹
 
 ## 运行依赖
 
@@ -69,6 +71,8 @@ desktop/
     index.html / styles.css / app.js   完整面板 + 单行悬浮工具栏
     picker.html / picker.js            应用/窗口选择器
     overlay.html / overlay.js          全屏框选遮罩
+    prompter.html / prompter.js        悬浮提示稿（提词器）
+    folders.html / folders.js          保存文件夹设置（截图 / 视频 / 音频）
   src-tauri/
     Cargo.toml / build.rs / tauri.conf.json / capabilities/
     icons/

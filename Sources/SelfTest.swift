@@ -98,6 +98,76 @@ enum SelfTest {
               AppCoordinator.shared.responds(to: #selector(AppCoordinator.toggleMic(_:))))
         check("系统声音开关动作绑定有效",
               AppCoordinator.shared.responds(to: #selector(AppCoordinator.toggleSystemAudio(_:))))
+        check("只录音、选择录音设备与提示稿动作绑定有效",
+              AppCoordinator.shared.responds(to: #selector(AppCoordinator.toggleRecordAudioOnly))
+                  && AppCoordinator.shared.responds(to: #selector(AppCoordinator.selectMicDevice(_:)))
+                  && AppCoordinator.shared.responds(to: #selector(AppCoordinator.togglePrompter)))
+        check("保存文件夹设置与分类打开动作绑定有效",
+              AppCoordinator.shared.responds(to: #selector(AppCoordinator.openFolderSettings))
+                  && AppCoordinator.shared.responds(to: #selector(AppCoordinator.openScreenshotFolder))
+                  && AppCoordinator.shared.responds(to: #selector(AppCoordinator.openVideoFolder))
+                  && AppCoordinator.shared.responds(to: #selector(AppCoordinator.openAudioFolder)))
+
+        let savedShotDir = OutputStore.customPath(for: .screenshot)
+        let savedVidDir = OutputStore.customPath(for: .video)
+        let savedAudDir = OutputStore.customPath(for: .audio)
+        let tmpBase = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("sr_dirs_\(UUID().uuidString)", isDirectory: true)
+        let tmpShot = tmpBase.appendingPathComponent("shot", isDirectory: true)
+        let tmpVid = tmpBase.appendingPathComponent("vid", isDirectory: true)
+        let tmpAud = tmpBase.appendingPathComponent("aud", isDirectory: true)
+        OutputStore.setCustomPath(tmpShot.path, for: .screenshot)
+        OutputStore.setCustomPath(tmpVid.path, for: .video)
+        OutputStore.setCustomPath(tmpAud.path, for: .audio)
+        let shotURLTest = OutputStore.uniqueURL(prefix: "Shot", ext: "png", kind: .screenshot)
+        let vidURLTest = OutputStore.uniqueURL(prefix: "Screen", ext: "mov", kind: .video)
+        let audURLTest = OutputStore.uniqueURL(prefix: "Audio", ext: "m4a", kind: .audio)
+        let dirsOK = shotURLTest.deletingLastPathComponent().standardizedFileURL.path == tmpShot.standardizedFileURL.path
+            && vidURLTest.deletingLastPathComponent().standardizedFileURL.path == tmpVid.standardizedFileURL.path
+            && audURLTest.deletingLastPathComponent().standardizedFileURL.path == tmpAud.standardizedFileURL.path
+        OutputStore.setCustomPath(savedShotDir, for: .screenshot)
+        OutputStore.setCustomPath(savedVidDir, for: .video)
+        OutputStore.setCustomPath(savedAudDir, for: .audio)
+        try? FileManager.default.removeItem(at: tmpBase)
+        let folderPanel = FolderSettingsController()
+        folderPanel.show()
+        let folderShown = folderPanel.isVisible
+        folderPanel.hide()
+        let folderHidden = !folderPanel.isVisible
+        check("分类保存目录路由与设置窗口显隐", dirsOK && folderShown && folderHidden,
+              "dirs=\(dirsOK), shown=\(folderShown), hidden=\(folderHidden)")
+        check("只录音文件名前缀为 Audio",
+              CaptureTarget.audioOnly(deviceName: "Built-in Mic").filePrefix == "Audio")
+
+        let savedDeviceID = RecorderController.shared.selectedMicDeviceID
+        RecorderController.shared.selectedMicDeviceID = "selftest-device-id"
+        let devicePersistOK = RecorderController.shared.selectedMicDeviceID == "selftest-device-id"
+        RecorderController.shared.selectedMicDeviceID = savedDeviceID
+        check("录音设备选择持久化读写", devicePersistOK)
+
+        let prompter = TeleprompterController()
+        let oldText = prompter.scriptText
+        let oldSize = prompter.fontSize
+        let oldSpeed = prompter.scrollSpeed
+        let oldOpacity = prompter.windowOpacity
+        prompter.scriptText = "自检提示稿内容"
+        prompter.fontSize = 99
+        prompter.scrollSpeed = 1
+        prompter.windowOpacity = 0.1
+        let prompterPersistOK = prompter.scriptText == "自检提示稿内容"
+            && prompter.fontSize == 40
+            && prompter.scrollSpeed == 10
+            && abs(prompter.windowOpacity - 0.45) < 0.001
+        prompter.show()
+        let prompterShown = prompter.isVisible
+        prompter.hide()
+        let prompterHidden = !prompter.isVisible
+        prompter.scriptText = oldText
+        prompter.fontSize = oldSize
+        prompter.scrollSpeed = oldSpeed
+        prompter.windowOpacity = oldOpacity
+        check("提示稿持久化、参数限制与显隐切换", prompterPersistOK && prompterShown && prompterHidden,
+              "persist=\(prompterPersistOK), shown=\(prompterShown), hidden=\(prompterHidden)")
 
         let savedCursor = RecorderController.shared.showCursor
         RecorderController.shared.showCursor = false
@@ -124,12 +194,15 @@ enum SelfTest {
             && testPanel.toolbarMicSwitchStateForTesting == .on
         let sysOnSynced = testPanel.systemAudioSwitchStateForTesting == .on
             && testPanel.toolbarSystemAudioSwitchStateForTesting == .on
+        let devicePopupOK = testPanel.micDevicePopupTitlesForTesting.first?.hasPrefix("系统默认") == true
         RecorderController.shared.micWanted = savedMic
         RecorderController.shared.systemAudioWanted = savedSysAudio
         check("录音开关（面板与工具栏）状态同步", micOffSynced && micOnSynced,
               "off=\(micOffSynced), on=\(micOnSynced)")
         check("系统声音开关（面板与工具栏）状态同步", sysOffSynced && sysOnSynced,
               "off=\(sysOffSynced), on=\(sysOnSynced)")
+        check("录音设备下拉框已填充默认项", devicePopupOK,
+              testPanel.micDevicePopupTitlesForTesting.first ?? "空")
 
         testPanel.show()
         let minBtnOK = testPanel.isWindowVisible
@@ -668,7 +741,7 @@ enum SelfTest {
     /// 分块送入 AudioMixer 混合，再经 AVAssetWriter 编为 48kHz 双声道 AAC 并解码校验左右声道峰值与时长。
     private static func audioMixerPipelineCheck() -> (ok: Bool, detail: String) {
         let url = URL(fileURLWithPath: NSTemporaryDirectory())
-            .appendingPathComponent("sr_mixer_selftest.mov")
+            .appendingPathComponent("sr_mixer_selftest.m4a")
         try? FileManager.default.removeItem(at: url)
 
         func makeMicSampleBuffer(startFrame: Int, frameCount: Int, sampleRate: Double) -> CMSampleBuffer? {
@@ -780,7 +853,7 @@ enum SelfTest {
         let mixer = AudioMixer(micGain: 1.0, systemGain: 1.0)
         mixer.start(at: .zero)
 
-        guard let writer = try? AVAssetWriter(outputURL: url, fileType: .mov) else {
+        guard let writer = try? AVAssetWriter(outputURL: url, fileType: .m4a) else {
             return (false, "无法创建 writer")
         }
         let input = AudioMixer.makeOutputWriterInput()
@@ -846,13 +919,16 @@ enum SelfTest {
                 }
             }
             let seconds = Double(total) / fmt.sampleRate
-            let ok = fmt.channelCount == 2
+            let videoTracks = trackCount(url, .video)
+            let audioTracks = trackCount(url, .audio)
+            let ok = videoTracks == 0 && audioTracks == 1
+                && fmt.channelCount == 2
                 && abs(fmt.sampleRate - 48_000) < 1
                 && seconds >= 0.85 && seconds <= 1.15
                 && peakL >= 0.45 && peakL <= 0.85
                 && peakR >= 0.45 && peakR <= 0.85
-            return (ok, String(format: "编码 %d 块 · %dch %.0fHz · 时长 %.2fs · 峰值 L=%.3f R=%.3f",
-                               appended, fmt.channelCount, fmt.sampleRate, seconds, peakL, peakR))
+            return (ok, String(format: "编码 %d 块 · m4a(v=%d,a=%d) · %dch %.0fHz · 时长 %.2fs · 峰值 L=%.3f R=%.3f",
+                               appended, videoTracks, audioTracks, fmt.channelCount, fmt.sampleRate, seconds, peakL, peakR))
         } catch {
             return (false, "混音解码失败: \(error.localizedDescription)")
         }

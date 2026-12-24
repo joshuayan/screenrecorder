@@ -26,7 +26,7 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
     }
 
     private static let displayModeKey = "ScreenRecorder.displayMode"
-    private static let panelContentSize = NSSize(width: 436, height: 552)
+    private static let panelContentSize = NSSize(width: 436, height: 658)
     private static let toolbarHeight: CGFloat = 50
 
     private weak var coordinator: AppCoordinator?
@@ -40,6 +40,10 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
     var toolbarMicSwitchStateForTesting: NSControl.StateValue { toolbarMicSwitch.state }
     var systemAudioSwitchStateForTesting: NSControl.StateValue { systemAudioSwitch.state }
     var toolbarSystemAudioSwitchStateForTesting: NSControl.StateValue { toolbarSysSwitch.state }
+    var micDevicePopupTitlesForTesting: [String] { micDevicePopup.itemTitles }
+    var selectedMicDeviceIDForTesting: String {
+        (micDevicePopup.selectedItem?.representedObject as? String) ?? ""
+    }
 
     private var hasPositionedOnce = false
     private let panelContentView = NSView(frame: NSRect(origin: .zero, size: panelContentSize))
@@ -55,6 +59,7 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
     private let recordFullButton = NSButton(title: "▶ 全屏录制", target: nil, action: nil)
     private let recordRegionButton = NSButton(title: "▭ 区域录制…", target: nil, action: nil)
     private let recordAppButton = NSButton(title: "🪟 应用录制…", target: nil, action: nil)
+    private let recordAudioButton = NSButton(title: "🎙 只录音", target: nil, action: nil)
     private let stopButton = NSButton(title: "⏹ 停止录制", target: nil, action: nil)
     private let shotFullButton = NSButton(title: "📷 全屏截图", target: nil, action: nil)
     private let shotRegionButton = NSButton(title: "🖼 区域截图…", target: nil, action: nil)
@@ -69,14 +74,21 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
     private let sysVolSlider = NSSlider(value: 0.85, minValue: 0, maxValue: 1, target: nil, action: nil)
     private let sysVolLabel = NSTextField(labelWithString: "85%")
     private let mixStatusLabel = NSTextField(labelWithString: "")
+    private let micDeviceLabel = NSTextField(labelWithString: "录音设备")
+    private let micDevicePopup = NSPopUpButton(frame: .zero, pullsDown: false)
+    private let refreshDevicesButton = NSButton(title: "", target: nil, action: nil)
     private let cursorSwitch = NSSwitch()
     private let cursorSwitchIcon = NSImageView()
     private let cursorSwitchLabel = NSTextField(labelWithString: "鼠标轨迹")
     private let micPermButton = NSButton(title: "🎙 申请麦克风权限", target: nil, action: nil)
     private let screenPermButton = NSButton(title: "🎬 申请屏幕录制权限", target: nil, action: nil)
     private let permission = NSTextField(wrappingLabelWithString: "")
+    private let prompterButton = NSButton(title: "📝 提示稿", target: nil, action: nil)
     private let switchToolbarButton = NSButton(title: "▬ 工具栏", target: nil, action: nil)
-    private let folderButton = NSButton(title: "📂 文件夹", target: nil, action: nil)
+    private let folderSettingsButton = NSButton(title: "📁 目录设置", target: nil, action: nil)
+    private let openShotFolderButton = NSButton(title: "📷 截图", target: nil, action: nil)
+    private let openVideoFolderButton = NSButton(title: "🎬 视频", target: nil, action: nil)
+    private let openAudioFolderButton = NSButton(title: "🎙 音频", target: nil, action: nil)
     private let quitButton = NSButton(title: "⏻ 退出", target: nil, action: nil)
 
     // MARK: - 单行工具栏控件
@@ -85,6 +97,7 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
     private let toolbarFullButton = NSButton(title: "全屏", target: nil, action: nil)
     private let toolbarRegionButton = NSButton(title: "区域", target: nil, action: nil)
     private let toolbarAppButton = NSButton(title: "应用", target: nil, action: nil)
+    private let toolbarAudioButton = NSButton(title: "录音", target: nil, action: nil)
     private let toolbarStopButton = NSButton(title: "停止", target: nil, action: nil)
     private let toolbarTargetLabel = NSTextField(labelWithString: "")
     private let toolbarShotButton = NSButton(title: "截图", target: nil, action: nil)
@@ -97,6 +110,7 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
     private let toolbarSysLabel = NSTextField(labelWithString: "系统声")
     private let toolbarSysSwitch = NSSwitch()
     private let toolbarCursorButton = NSButton(title: "录鼠标", target: nil, action: nil)
+    private let toolbarPrompterButton = NSButton(title: "提示稿", target: nil, action: nil)
     private let toolbarExpandButton = NSButton(title: "面板", target: nil, action: nil)
     private let toolbarQuitButton = NSButton(title: "退出", target: nil, action: nil)
 
@@ -280,13 +294,23 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
         configure(recordFullButton, action: #selector(AppCoordinator.toggleRecordFullscreen))
         configure(recordRegionButton, action: #selector(AppCoordinator.toggleRecordRegion))
         configure(recordAppButton, action: #selector(AppCoordinator.toggleRecordApp))
+        configure(recordAudioButton, action: #selector(AppCoordinator.toggleRecordAudioOnly))
         configure(stopButton, action: #selector(AppCoordinator.stopRecording))
         stopButton.hasDestructiveAction = true
         configure(shotFullButton, action: #selector(AppCoordinator.takeScreenshot))
         configure(shotRegionButton, action: #selector(AppCoordinator.takeRegionScreenshot))
+        configure(prompterButton, action: #selector(AppCoordinator.togglePrompter))
+        prompterButton.toolTip = "打开/关闭提示稿窗口 ⇧⌘P"
         configure(switchToolbarButton, action: #selector(toggleDisplayModeClicked), target: self)
         switchToolbarButton.toolTip = "切换为单行悬浮工具栏"
-        configure(folderButton, action: #selector(AppCoordinator.openFolder))
+        configure(folderSettingsButton, action: #selector(AppCoordinator.openFolderSettings))
+        folderSettingsButton.toolTip = "分别设置截图、视频与音频的保存文件夹"
+        configure(openShotFolderButton, action: #selector(AppCoordinator.openScreenshotFolder))
+        openShotFolderButton.toolTip = "打开截图保存文件夹"
+        configure(openVideoFolderButton, action: #selector(AppCoordinator.openVideoFolder))
+        openVideoFolderButton.toolTip = "打开视频保存文件夹"
+        configure(openAudioFolderButton, action: #selector(AppCoordinator.openAudioFolder))
+        openAudioFolderButton.toolTip = "打开音频保存文件夹"
         configure(quitButton, action: #selector(AppCoordinator.quitApp))
         micSwitch.target = coordinator
         micSwitch.action = #selector(AppCoordinator.toggleMic(_:))
@@ -331,6 +355,22 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
         mixStatusLabel.font = .systemFont(ofSize: 11)
         mixStatusLabel.textColor = .secondaryLabelColor
 
+        micDeviceLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        micDeviceLabel.textColor = .secondaryLabelColor
+        micDevicePopup.controlSize = .small
+        micDevicePopup.font = .systemFont(ofSize: 12)
+        micDevicePopup.target = coordinator
+        micDevicePopup.action = #selector(AppCoordinator.selectMicDevice(_:))
+        micDevicePopup.translatesAutoresizingMaskIntoConstraints = false
+        micDevicePopup.widthAnchor.constraint(equalToConstant: 248).isActive = true
+
+        refreshDevicesButton.image = symbolImage("arrow.clockwise")
+        refreshDevicesButton.bezelStyle = .rounded
+        refreshDevicesButton.controlSize = .small
+        refreshDevicesButton.target = coordinator
+        refreshDevicesButton.action = #selector(AppCoordinator.refreshAudioDevices)
+        refreshDevicesButton.toolTip = "刷新录音设备列表"
+
         cursorSwitch.target = coordinator
         cursorSwitch.action = #selector(AppCoordinator.toggleCursor(_:))
         cursorSwitch.controlSize = .small
@@ -368,6 +408,11 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
         volumesRow.spacing = 18
         volumesRow.alignment = .centerY
 
+        let deviceRow = NSStackView(views: [micDeviceLabel, micDevicePopup, refreshDevicesButton])
+        deviceRow.orientation = .horizontal
+        deviceRow.spacing = 8
+        deviceRow.alignment = .centerY
+
         let cursorRow = NSStackView(views: [cursorSwitchIcon, cursorSwitchLabel, cursorSwitch])
         cursorRow.orientation = .horizontal
         cursorRow.spacing = 6
@@ -391,7 +436,7 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
         resultLabel.maximumNumberOfLines = 2
 
         let hotkeys = NSTextField(wrappingLabelWithString:
-            "快捷键：⇧⌘R 全屏 · ⇧⌘A 区域 · ⇧⌘W 应用 · ⇧⌘S 截图 · ⇧⌘X 区域截图 · ⇧⌘M 麦克风 · ⌘M 最小化 · ⌘Q 退出")
+            "快捷键：⇧⌘R 全屏 · ⇧⌘A 区域 · ⇧⌘W 应用 · ⇧⌘U 只录音 · ⇧⌘P 提示稿 · ⇧⌘S 截图 · ⇧⌘X 区域截图 · ⇧⌘M 麦克风 · ⌘M 最小化 · ⌘Q 退出")
         hotkeys.font = .systemFont(ofSize: 11)
         hotkeys.textColor = .secondaryLabelColor
         hotkeys.alignment = .center
@@ -414,15 +459,18 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
             screenPermButton,
             statusLabel,
             timerLabel,
-            row([recordFullButton, recordRegionButton, recordAppButton]),
+            row([recordFullButton, recordRegionButton]),
+            row([recordAppButton, recordAudioButton]),
             stopButton,
             row([shotFullButton, shotRegionButton]),
             audioSwitchesRow,
             volumesRow,
+            deviceRow,
             cursorMixRow,
             micHint,
             micPermButton,
-            row([switchToolbarButton, folderButton, quitButton]),
+            row([folderSettingsButton, openShotFolderButton, openVideoFolderButton, openAudioFolderButton]),
+            row([prompterButton, switchToolbarButton, quitButton]),
             hotkeys,
             permission,
             resultLabel
@@ -529,6 +577,11 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
                                toolTip: "应用/窗口录制 ⇧⌘W")
         styleToolbarButton(toolbarAppButton, title: "应用", symbol: "macwindow")
 
+        configureToolbarButton(toolbarAudioButton,
+                               action: #selector(AppCoordinator.toggleRecordAudioOnly),
+                               toolTip: "只录音（不录画面） ⇧⌘U")
+        styleToolbarButton(toolbarAudioButton, title: "录音", symbol: "waveform")
+
         configureToolbarButton(toolbarStopButton,
                                action: #selector(AppCoordinator.stopRecording),
                                toolTip: "停止录制 ⇧⌘R")
@@ -601,6 +654,11 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
                                toolTip: "开/关鼠标轨迹录制")
         styleToolbarButton(toolbarCursorButton, title: "录鼠标", symbol: "cursorarrow.click.2")
 
+        configureToolbarButton(toolbarPrompterButton,
+                               action: #selector(AppCoordinator.togglePrompter),
+                               toolTip: "打开/关闭提示稿 ⇧⌘P")
+        styleToolbarButton(toolbarPrompterButton, title: "提示稿", symbol: "doc.text")
+
         configureToolbarButton(toolbarExpandButton,
                                action: #selector(toggleDisplayModeClicked),
                                target: self,
@@ -619,12 +677,14 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
             toolbarFullButton,
             toolbarRegionButton,
             toolbarAppButton,
+            toolbarAudioButton,
             toolbarStopButton,
             toolbarTargetLabel,
             toolbarShotButton,
             toolbarMicGroup,
             toolbarSysGroup,
             toolbarCursorButton,
+            toolbarPrompterButton,
             makeSeparator(),
             toolbarExpandButton,
             toolbarQuitButton
@@ -662,6 +722,9 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
             case .region:
                 statusLabel.stringValue = "● 区域录制中"
                 toolbarTargetLabel.stringValue = "区域"
+            case .audioOnly(let devName):
+                statusLabel.stringValue = devName.isEmpty ? "● 仅录音中（系统声）" : "● 仅录音：\(devName)"
+                toolbarTargetLabel.stringValue = "录音"
             case .display, .none:
                 statusLabel.stringValue = "● 全屏录制中"
                 toolbarTargetLabel.stringValue = "全屏"
@@ -670,6 +733,7 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
             recordFullButton.isEnabled = false
             recordRegionButton.isEnabled = false
             recordAppButton.isEnabled = false
+            recordAudioButton.isEnabled = false
             stopButton.isEnabled = true
             shotFullButton.title = "📷 截取当前画面 ⇧⌘S"
             toolbarShotButton.toolTip = "截取当前录制画面 ⇧⌘S"
@@ -679,6 +743,7 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
             recordFullButton.isEnabled = false
             recordRegionButton.isEnabled = false
             recordAppButton.isEnabled = false
+            recordAudioButton.isEnabled = false
             stopButton.isEnabled = false
             shotFullButton.title = "📷 全屏截图"
             toolbarTargetLabel.stringValue = "启动中…"
@@ -689,6 +754,7 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
             recordFullButton.isEnabled = false
             recordRegionButton.isEnabled = false
             recordAppButton.isEnabled = false
+            recordAudioButton.isEnabled = false
             stopButton.isEnabled = false
             shotFullButton.title = "📷 全屏截图"
             toolbarTargetLabel.stringValue = "保存中…"
@@ -699,6 +765,7 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
             recordFullButton.isEnabled = true
             recordRegionButton.isEnabled = true
             recordAppButton.isEnabled = true
+            recordAudioButton.isEnabled = true
             stopButton.isEnabled = false
             shotFullButton.title = "📷 全屏截图"
             toolbarTargetLabel.stringValue = ""
@@ -723,6 +790,7 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
         sysVolSlider.isEnabled = recorder.systemAudioWanted
         refreshVolumeLabels()
 
+        refreshMicDevicePopup(disabled: busy)
         mixStatusLabel.stringValue = "当前：\(recorder.plannedAudioSummary)"
 
         if recorder.systemAudioWanted {
@@ -774,7 +842,7 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
             toolbarMicGroup.toolTip = tip
             toolbarMicSwitch.toolTip = tip
         } else if recorder.micWanted {
-            let name = AVCaptureDevice.default(for: .audio)?.localizedName ?? ""
+            let name = recorder.activeMicDeviceName
             micHint.stringValue = "🎙 已开启录音：\(name)"
             micSwitchIcon.image = symbolImage("mic.fill")
             micSwitchIcon.contentTintColor = .controlAccentColor
@@ -812,6 +880,20 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
         }
         toolbarCursorButton.isEnabled = !busy
 
+        if coordinator.prompter.isVisible {
+            styleToolbarButton(toolbarPrompterButton,
+                               title: "提示稿",
+                               symbol: "doc.text",
+                               tint: .controlAccentColor,
+                               textColor: .labelColor)
+        } else {
+            styleToolbarButton(toolbarPrompterButton,
+                               title: "提示稿",
+                               symbol: "doc.text",
+                               tint: .secondaryLabelColor,
+                               textColor: .secondaryLabelColor)
+        }
+
         micPermButton.isHidden = recorder.micAuthorized || !recorder.micExists
         micPermButton.isEnabled = !busy
 
@@ -840,6 +922,40 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
         sysVolLabel.stringValue = "\(Int(round(recorder.systemAudioVolume * 100)))%"
     }
 
+    private func refreshMicDevicePopup(disabled: Bool) {
+        guard let recorder = coordinator?.recorder else { return }
+        let devices = recorder.availableAudioInputDevices()
+        let selectedID = recorder.selectedMicDeviceID
+        micDevicePopup.removeAllItems()
+
+        let defaultName = devices.first(where: { $0.isDefault })?.name ?? ""
+        let defaultTitle = defaultName.isEmpty ? "系统默认（未检测到设备）" : "系统默认（\(defaultName)）"
+        micDevicePopup.addItem(withTitle: defaultTitle)
+        micDevicePopup.lastItem?.representedObject = ""
+
+        if !devices.isEmpty {
+            micDevicePopup.menu?.addItem(.separator())
+            for d in devices {
+                let title = d.isDefault ? "\(d.name)（系统默认）" : d.name
+                micDevicePopup.addItem(withTitle: title)
+                micDevicePopup.lastItem?.representedObject = d.id
+            }
+        }
+
+        var selectedIndex = 0
+        if !selectedID.isEmpty {
+            for (idx, item) in micDevicePopup.itemArray.enumerated() {
+                if let obj = item.representedObject as? String, obj == selectedID {
+                    selectedIndex = idx
+                    break
+                }
+            }
+        }
+        micDevicePopup.selectItem(at: selectedIndex)
+        micDevicePopup.isEnabled = !disabled && !devices.isEmpty
+        refreshDevicesButton.isEnabled = !disabled
+    }
+
     private func syncToolbarLayoutState() {
         guard let recorder = coordinator?.recorder else { return }
         let recording = recorder.isRecording
@@ -848,12 +964,14 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
         toolbarFullButton.isHidden = recording
         toolbarRegionButton.isHidden = recording
         toolbarAppButton.isHidden = recording
+        toolbarAudioButton.isHidden = recording
         toolbarStopButton.isHidden = !recording
         toolbarTargetLabel.isHidden = !busy
 
         toolbarFullButton.isEnabled = !busy
         toolbarRegionButton.isEnabled = !busy
         toolbarAppButton.isEnabled = !busy
+        toolbarAudioButton.isEnabled = !busy
         toolbarStopButton.isEnabled = recording
         toolbarScreenPermButton.isHidden = recorder.screenAuthorized
         toolbarScreenPermButton.isEnabled = !busy

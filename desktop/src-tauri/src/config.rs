@@ -4,6 +4,13 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputKind {
+    Screenshot,
+    Video,
+    Audio,
+}
+
 /// Persisted user settings shared across UI, tray, and recorder engine.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -15,6 +22,15 @@ pub struct AppSettings {
     pub mic_volume: f32,
     pub system_audio_volume: f32,
     pub show_cursor: bool,
+    pub mic_device: String,
+    pub prompter_text: String,
+    pub prompter_font_size: u32,
+    pub prompter_scroll_speed: u32,
+    pub prompter_opacity: f32,
+    pub prompter_auto_scroll: bool,
+    pub screenshot_dir: String,
+    pub video_dir: String,
+    pub audio_dir: String,
 }
 
 impl Default for AppSettings {
@@ -26,6 +42,15 @@ impl Default for AppSettings {
             mic_volume: 1.0,
             system_audio_volume: 0.85,
             show_cursor: true,
+            mic_device: String::new(),
+            prompter_text: String::new(),
+            prompter_font_size: 22,
+            prompter_scroll_speed: 36,
+            prompter_opacity: 0.94,
+            prompter_auto_scroll: true,
+            screenshot_dir: String::new(),
+            video_dir: String::new(),
+            audio_dir: String::new(),
         }
     }
 }
@@ -43,6 +68,15 @@ impl AppSettings {
             mic_volume: self.mic_volume.clamp(0.0, 1.0),
             system_audio_volume: self.system_audio_volume.clamp(0.0, 1.0),
             show_cursor: self.show_cursor,
+            mic_device: self.mic_device.trim().to_string(),
+            prompter_text: self.prompter_text.clone(),
+            prompter_font_size: self.prompter_font_size.clamp(14, 40),
+            prompter_scroll_speed: self.prompter_scroll_speed.clamp(10, 120),
+            prompter_opacity: self.prompter_opacity.clamp(0.45, 1.0),
+            prompter_auto_scroll: self.prompter_auto_scroll,
+            screenshot_dir: self.screenshot_dir.trim().to_string(),
+            video_dir: self.video_dir.trim().to_string(),
+            audio_dir: self.audio_dir.trim().to_string(),
         }
     }
 
@@ -88,7 +122,7 @@ pub fn save_settings(settings: &AppSettings) {
 }
 
 /// Default output folder: `<Videos>/ScreenRecorder` (fallback `~/Videos/ScreenRecorder`).
-pub fn output_dir() -> PathBuf {
+pub fn default_output_dir() -> PathBuf {
     let base = UserDirs::new()
         .and_then(|u| u.video_dir().map(|p| p.to_path_buf()))
         .or_else(|| UserDirs::new().map(|u| u.home_dir().join("Videos")))
@@ -96,6 +130,43 @@ pub fn output_dir() -> PathBuf {
     let dir = base.join("ScreenRecorder");
     let _ = fs::create_dir_all(&dir);
     dir
+}
+
+pub fn output_dir() -> PathBuf {
+    default_output_dir()
+}
+
+fn expand_tilde_path(raw: &str) -> PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        if let Some(u) = UserDirs::new() {
+            return u.home_dir().to_path_buf();
+        }
+    } else if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        if let Some(u) = UserDirs::new() {
+            return u.home_dir().join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+/// Resolve effective output directory for a media kind; falls back to `default_output_dir()` if unset or unusable.
+pub fn resolve_output_dir(settings: &AppSettings, kind: OutputKind) -> PathBuf {
+    let raw = match kind {
+        OutputKind::Screenshot => settings.screenshot_dir.trim(),
+        OutputKind::Video => settings.video_dir.trim(),
+        OutputKind::Audio => settings.audio_dir.trim(),
+    };
+    if !raw.is_empty() {
+        let candidate = expand_tilde_path(raw);
+        if fs::create_dir_all(&candidate).is_ok() && candidate.is_dir() {
+            return candidate;
+        }
+    }
+    default_output_dir()
 }
 
 pub fn timestamp() -> String {
@@ -119,8 +190,8 @@ pub fn sanitized_file_prefix(app_name: &str) -> String {
     }
 }
 
-pub fn unique_output_path(prefix: &str, ext: &str) -> PathBuf {
-    let dir = output_dir();
+pub fn unique_output_path_in(dir: &std::path::Path, prefix: &str, ext: &str) -> PathBuf {
+    let _ = fs::create_dir_all(dir);
     let base = format!("{prefix}_{}", timestamp());
     let mut candidate = dir.join(format!("{base}.{ext}"));
     let mut idx = 2;
@@ -129,6 +200,21 @@ pub fn unique_output_path(prefix: &str, ext: &str) -> PathBuf {
         idx += 1;
     }
     candidate
+}
+
+pub fn unique_output_path_for(
+    settings: &AppSettings,
+    kind: OutputKind,
+    prefix: &str,
+    ext: &str,
+) -> PathBuf {
+    let dir = resolve_output_dir(settings, kind);
+    unique_output_path_in(&dir, prefix, ext)
+}
+
+#[allow(dead_code)]
+pub fn unique_output_path(prefix: &str, ext: &str) -> PathBuf {
+    unique_output_path_in(&default_output_dir(), prefix, ext)
 }
 
 /// Compute even H.264-safe pixel dimensions (`>= 16`, `<= max_dim`) preserving aspect ratio.
@@ -178,12 +264,73 @@ mod tests {
             mic_volume: 1.8,
             system_audio_volume: -0.2,
             show_cursor: false,
+            mic_device: "  USB Mic  ".to_string(),
+            prompter_text: "Hello".to_string(),
+            prompter_font_size: 80,
+            prompter_scroll_speed: 2,
+            prompter_opacity: 0.1,
+            prompter_auto_scroll: true,
+            screenshot_dir: "  /tmp/shots  ".to_string(),
+            video_dir: "  /tmp/videos  ".to_string(),
+            audio_dir: "  /tmp/audio  ".to_string(),
         }
         .normalized();
         assert_eq!(s.display_mode, "panel");
         assert_eq!(s.mic_volume, 1.0);
         assert_eq!(s.system_audio_volume, 0.0);
+        assert_eq!(s.mic_device, "USB Mic");
+        assert_eq!(s.prompter_font_size, 40);
+        assert_eq!(s.prompter_scroll_speed, 10);
+        assert!((s.prompter_opacity - 0.45).abs() < 1e-5);
+        assert_eq!(s.screenshot_dir, "/tmp/shots");
+        assert_eq!(s.video_dir, "/tmp/videos");
+        assert_eq!(s.audio_dir, "/tmp/audio");
         assert_eq!(s.planned_audio_summary(true), "混音（麦克风+系统声）");
         assert_eq!(s.planned_audio_summary(false), "仅系统声");
+    }
+
+    #[test]
+    fn custom_output_dirs_resolve_and_fallback() {
+        let base = std::env::temp_dir().join(format!(
+            "sr_dirs_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let shot_dir = base.join("shots");
+        let vid_dir = base.join("videos");
+        let aud_dir = base.join("audio");
+
+        let s = AppSettings {
+            screenshot_dir: shot_dir.to_string_lossy().to_string(),
+            video_dir: vid_dir.to_string_lossy().to_string(),
+            audio_dir: aud_dir.to_string_lossy().to_string(),
+            ..AppSettings::default()
+        };
+
+        assert_eq!(resolve_output_dir(&s, OutputKind::Screenshot), shot_dir);
+        assert_eq!(resolve_output_dir(&s, OutputKind::Video), vid_dir);
+        assert_eq!(resolve_output_dir(&s, OutputKind::Audio), aud_dir);
+        assert_eq!(
+            unique_output_path_for(&s, OutputKind::Screenshot, "Shot", "png")
+                .parent()
+                .unwrap(),
+            shot_dir.as_path()
+        );
+        assert_eq!(
+            unique_output_path_for(&s, OutputKind::Audio, "Audio", "m4a")
+                .parent()
+                .unwrap(),
+            aud_dir.as_path()
+        );
+
+        let cleared = AppSettings::default();
+        assert_eq!(
+            resolve_output_dir(&cleared, OutputKind::Video),
+            default_output_dir()
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

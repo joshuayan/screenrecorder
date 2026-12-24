@@ -100,6 +100,7 @@ enum CaptureTarget {
     case region(display: CGDirectDisplayID, rect: NSRect)
     case window(WindowTarget)
     case application(ApplicationTarget)
+    case audioOnly(deviceName: String)
 
     var displayLabel: String {
         switch self {
@@ -111,6 +112,8 @@ enum CaptureTarget {
             return w.fullLabel
         case .application(let a):
             return "\(a.displayAppName)（全部窗口）"
+        case .audioOnly(let deviceName):
+            return deviceName.isEmpty ? "仅录音（系统声音）" : "仅录音（\(deviceName)）"
         }
     }
 
@@ -124,6 +127,8 @@ enum CaptureTarget {
             return "窗口 · \(w.displayAppName)"
         case .application(let a):
             return "应用 · \(a.displayAppName)"
+        case .audioOnly:
+            return "录音"
         }
     }
 
@@ -135,12 +140,14 @@ enum CaptureTarget {
             return AppWindowCatalog.sanitizedFilePrefix(for: w.displayAppName)
         case .application(let a):
             return AppWindowCatalog.sanitizedFilePrefix(for: a.displayAppName)
+        case .audioOnly:
+            return "Audio"
         }
     }
 
     var targetPID: pid_t? {
         switch self {
-        case .display, .region:
+        case .display, .region, .audioOnly:
             return nil
         case .window(let w):
             return w.pid

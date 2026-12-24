@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>保存文件夹设置</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="folders-page">
+    <p class="folders-intro">可分别为截图、视频和音频指定保存文件夹；留空或目录不可用时自动使用默认目录。</p>
+
+    <div class="folder-section">
+      <label class="folder-label" for="dir-screenshot">📷 截图文件夹</label>
+      <div class="folder-row">
+        <input id="dir-screenshot" type="text" class="folder-input" placeholder="使用默认目录" />
+        <button data-pick="screenshot" class="btn btn-small">选择…</button>
+        <button data-open="screenshot" class="btn btn-small">打开</button>
+        <button data-reset="screenshot" class="btn btn-small subtle">重置</button>
+      </div>
+    </div>
+
+    <div class="folder-section">
+      <label class="folder-label" for="dir-video">🎬 视频文件夹</label>
+      <div class="folder-row">
+        <input id="dir-video" type="text" class="folder-input" placeholder="使用默认目录" />
+        <button data-pick="video" class="btn btn-small">选择…</button>
+        <button data-open="video" class="btn btn-small">打开</button>
+        <button data-reset="video" class="btn btn-small subtle">重置</button>
+      </div>
+    </div>
+
+    <div class="folder-section">
+      <label class="folder-label" for="dir-audio">🎙 音频文件夹</label>
+      <div class="folder-row">
+        <input id="dir-audio" type="text" class="folder-input" placeholder="使用默认目录" />
+        <button data-pick="audio" class="btn btn-small">选择…</button>
+        <button data-open="audio" class="btn btn-small">打开</button>
+        <button data-reset="audio" class="btn btn-small subtle">重置</button>
+      </div>
+    </div>
+
+    <div class="folders-footer">
+      <span id="default-dir-hint" class="folders-hint"></span>
+      <div class="folders-actions">
+        <button id="btn-reset-all" class="btn btn-small">全部恢复默认</button>
+        <button id="btn-save-dirs" class="btn btn-small btn-primary">保存</button>
+        <button id="btn-close-dirs" class="btn btn-small subtle">关闭</button>
+      </div>
+    </div>
+    <div id="folders-msg" class="folders-msg"></div>
+  </div>
+
+  <script src="folders.js"></script>
+</body>
+</html>

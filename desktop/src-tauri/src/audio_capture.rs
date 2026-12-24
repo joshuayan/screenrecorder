@@ -8,20 +8,75 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 #[derive(Debug, Clone, Serialize)]
+pub struct AudioInputDevice {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct AudioProbe {
     pub mic_available: bool,
     pub mic_name: String,
     pub system_audio_supported: bool,
+    pub input_devices: Vec<AudioInputDevice>,
 }
 
-pub fn probe_audio() -> AudioProbe {
+pub fn list_audio_input_devices() -> Vec<AudioInputDevice> {
     let host = cpal::default_host();
-    let mic_device = host.default_input_device();
-    let mic_name = mic_device
-        .as_ref()
+    let default_name = host
+        .default_input_device()
         .and_then(|d| d.name().ok())
-        .unwrap_or_default();
-    let mic_available = mic_device.is_some();
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut seen = Vec::<String>::new();
+    let mut devices = Vec::<AudioInputDevice>::new();
+    if let Ok(iter) = host.input_devices() {
+        for dev in iter {
+            let Ok(raw_name) = dev.name() else {
+                continue;
+            };
+            let name = raw_name.trim().to_string();
+            if name.is_empty() || seen.iter().any(|s| s == &name) {
+                continue;
+            }
+            let is_default = default_name.as_deref() == Some(name.as_str());
+            seen.push(name.clone());
+            devices.push(AudioInputDevice {
+                id: name.clone(),
+                name,
+                is_default,
+            });
+        }
+    }
+
+    devices.sort_by(|a, b| {
+        b.is_default
+            .cmp(&a.is_default)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    devices
+}
+
+pub fn probe_audio(preferred_device: &str) -> AudioProbe {
+    let host = cpal::default_host();
+    let input_devices = list_audio_input_devices();
+    let preferred = preferred_device.trim();
+
+    let mic_name = if !preferred.is_empty() {
+        input_devices
+            .iter()
+            .find(|d| d.id == preferred)
+            .map(|d| d.name.clone())
+    } else {
+        None
+    }
+    .or_else(|| input_devices.iter().find(|d| d.is_default).map(|d| d.name.clone()))
+    .or_else(|| host.default_input_device().and_then(|d| d.name().ok()))
+    .unwrap_or_default();
+
+    let mic_available = !input_devices.is_empty() || host.default_input_device().is_some();
 
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     let system_audio_supported = true;
@@ -32,6 +87,7 @@ pub fn probe_audio() -> AudioProbe {
         mic_available,
         mic_name,
         system_audio_supported,
+        input_devices,
     }
 }
 
@@ -48,6 +104,7 @@ impl AudioCaptureSession {
         start_time: Instant,
         want_mic: bool,
         want_system: bool,
+        mic_device: Option<&str>,
     ) -> Self {
         let mut streams = Vec::new();
         let mut threads = Vec::new();
@@ -55,7 +112,7 @@ impl AudioCaptureSession {
 
         if want_mic {
             if let Some(stream) =
-                open_cpal_input(AudioSource::Mic, Arc::clone(&mixer), start_time)
+                open_cpal_input(AudioSource::Mic, Arc::clone(&mixer), start_time, mic_device)
             {
                 if stream.play().is_ok() {
                     streams.push(stream);
@@ -189,9 +246,16 @@ fn open_cpal_input(
     source: AudioSource,
     mixer: Arc<Mutex<AudioMixer>>,
     start_time: Instant,
+    preferred_device: Option<&str>,
 ) -> Option<Stream> {
     let host = cpal::default_host();
-    let device = host.default_input_device()?;
+    let target_name = preferred_device.map(|s| s.trim()).filter(|s| !s.is_empty());
+    let matched = target_name.and_then(|target| {
+        host.input_devices()
+            .ok()?
+            .find(|d| d.name().ok().as_deref() == Some(target))
+    });
+    let device = matched.or_else(|| host.default_input_device())?;
     let supported = device.default_input_config().ok()?;
     build_stream_for_device(&device, supported, source, mixer, start_time)
 }

@@ -9,6 +9,8 @@ final class AppCoordinator: NSObject {
     let recorder = RecorderController.shared
     let overlay = SelectionOverlayController()
     let appPicker = AppPickerController()
+    let prompter = TeleprompterController()
+    let folderSettings = FolderSettingsController()
 
     private var panelController: ControlPanelController?
     private var statusItem: NSStatusItem?
@@ -43,12 +45,36 @@ final class AppCoordinator: NSObject {
         panelController?.onVisibilityChange = { [weak self] in
             self?.rebuildStatusMenu()
         }
+        prompter.coordinator = self
+        prompter.onVisibilityChange = { [weak self] in
+            self?.rebuildStatusMenu()
+            self?.panelController?.refresh()
+        }
+        folderSettings.onChange = { [weak self] in
+            self?.refreshUI()
+        }
         panelController?.show()
         installMainMenu()
         installStatusItem()
         registerHotKeys()
         NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.recorder.refreshMicStatus()
+            self?.refreshUI()
+        }
+        NotificationCenter.default.addObserver(
+            forName: AVCaptureDevice.wasConnectedNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.recorder.refreshMicStatus()
+            self?.refreshUI()
+        }
+        NotificationCenter.default.addObserver(
+            forName: AVCaptureDevice.wasDisconnectedNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
@@ -101,6 +127,8 @@ final class AppCoordinator: NSObject {
             (kVK_ANSI_R, { [weak self] in self?.toggleRecordFullscreen() }, "⇧⌘R 全屏录制/停止"),
             (kVK_ANSI_A, { [weak self] in self?.toggleRecordRegion() }, "⇧⌘A 区域录制"),
             (kVK_ANSI_W, { [weak self] in self?.toggleRecordApp() }, "⇧⌘W 应用录制"),
+            (kVK_ANSI_U, { [weak self] in self?.toggleRecordAudioOnly() }, "⇧⌘U 只录音"),
+            (kVK_ANSI_P, { [weak self] in self?.togglePrompter() }, "⇧⌘P 提示稿"),
             (kVK_ANSI_S, { [weak self] in self?.takeScreenshot() }, "⇧⌘S 截图"),
             (kVK_ANSI_X, { [weak self] in self?.takeRegionScreenshot() }, "⇧⌘X 区域截图"),
             (kVK_ANSI_M, { [weak self] in self?.toggleMic(nil) }, "⇧⌘M 麦克风")
@@ -233,6 +261,68 @@ final class AppCoordinator: NSObject {
         refreshUI()
     }
 
+    /// ⇧⌘U：空闲=仅录音（.m4a）；录制中=停止
+    @objc func toggleRecordAudioOnly() {
+        if recorder.isRecording {
+            recorder.stop()
+            return
+        }
+        guard !overlay.isActive, !appPicker.isActive, !recorder.isStarting, !recorder.isStopping else {
+            NSSound.beep()
+            return
+        }
+        recorder.refreshMicStatus()
+        if recorder.micWanted && recorder.micExists && !recorder.micAuthorized && !recorder.systemAudioWanted {
+            requestMicPermission()
+            return
+        }
+        let audio = recorder.plannedAudioSummary
+        let devName = recorder.micWillBeUsed ? recorder.activeMicDeviceName : ""
+        recorder.start(target: .audioOnly(deviceName: devName)) { [weak self] err in
+            guard let self else { return }
+            if let err {
+                self.lastResult = "❌ \(err)"
+            } else {
+                self.lastResult = "● 仅录音中（\(audio)）"
+                if self.prompter.hasScript && !self.prompter.isVisible {
+                    self.prompter.show()
+                }
+            }
+            self.refreshUI()
+        }
+    }
+
+    /// ⇧⌘P：打开/关闭提示稿悬浮窗
+    @objc func togglePrompter() {
+        prompter.toggle()
+        refreshUI()
+    }
+
+    /// 切换录音设备（支持 NSPopUpButton 与 NSMenuItem）
+    @objc func selectMicDevice(_ sender: Any?) {
+        guard !recorder.isRecording, !recorder.isStarting, !recorder.isStopping else {
+            NSSound.beep()
+            refreshUI()
+            return
+        }
+        let deviceID: String
+        if let popup = sender as? NSPopUpButton {
+            deviceID = (popup.selectedItem?.representedObject as? String) ?? ""
+        } else if let item = sender as? NSMenuItem {
+            deviceID = (item.representedObject as? String) ?? ""
+        } else {
+            return
+        }
+        recorder.selectedMicDeviceID = deviceID
+        refreshUI()
+    }
+
+    /// 手动刷新可用录音设备列表
+    @objc func refreshAudioDevices() {
+        recorder.refreshMicStatus()
+        refreshUI()
+    }
+
     @objc func stopRecording() {
         guard !overlay.isActive else { NSSound.beep(); return }
         recorder.stop()
@@ -250,6 +340,8 @@ final class AppCoordinator: NSObject {
             case .application:
                 savedURL = recorder.snapshotCurrentFrame().flatMap(Screenshotter.save(cgImage:))
                     ?? Screenshotter.capture(region: nil)
+            case .audioOnly:
+                savedURL = Screenshotter.capture(region: nil)
             default:
                 let region = recorder.recordingRegion
                     ?? (recorder.recordingDisplayFrame.isNull ? nil : recorder.recordingDisplayFrame)
@@ -408,7 +500,27 @@ final class AppCoordinator: NSObject {
 
     @objc func openFolder() {
         guard !overlay.isActive else { NSSound.beep(); return }
-        NSWorkspace.shared.open(OutputStore.folder)
+        NSWorkspace.shared.open(OutputStore.folder(for: .video))
+    }
+
+    @objc func openFolderSettings() {
+        guard !overlay.isActive else { NSSound.beep(); return }
+        folderSettings.show()
+    }
+
+    @objc func openScreenshotFolder() {
+        guard !overlay.isActive else { NSSound.beep(); return }
+        NSWorkspace.shared.open(OutputStore.folder(for: .screenshot))
+    }
+
+    @objc func openVideoFolder() {
+        guard !overlay.isActive else { NSSound.beep(); return }
+        NSWorkspace.shared.open(OutputStore.folder(for: .video))
+    }
+
+    @objc func openAudioFolder() {
+        guard !overlay.isActive else { NSSound.beep(); return }
+        NSWorkspace.shared.open(OutputStore.folder(for: .audio))
     }
 
     @objc func showPanel() {
@@ -460,6 +572,12 @@ final class AppCoordinator: NSObject {
 
     func refreshUI() {
         panelController?.refresh()
+        prompter.syncRecordingState(
+            isRecording: recorder.isRecording,
+            startedAt: recorder.startedAt,
+            isStarting: recorder.isStarting,
+            isStopping: recorder.isStopping
+        )
         rebuildStatusMenu()
         updateStatusTitle()
         restartTickerIfNeeded()
@@ -499,6 +617,10 @@ final class AppCoordinator: NSObject {
         }
         addItem("▭ 区域录制…    ⇧⌘A", #selector(toggleRecordRegion))
         addItem("🪟 应用录制…    ⇧⌘W", #selector(toggleRecordApp))
+        let audioOnlyItem = NSMenuItem(title: "🎙 只录音    ⇧⌘U", action: #selector(toggleRecordAudioOnly), keyEquivalent: "")
+        audioOnlyItem.target = self
+        audioOnlyItem.isEnabled = !recorder.isRecording && !recorder.isStarting && !recorder.isStopping
+        menu.addItem(audioOnlyItem)
         menu.addItem(.separator())
         addItem("📷 截图    ⇧⌘S", #selector(takeScreenshot))
         addItem("🖼 区域截图…    ⇧⌘X", #selector(takeRegionScreenshot))
@@ -511,6 +633,32 @@ final class AppCoordinator: NSObject {
         sysAudio.target = self
         sysAudio.state = recorder.systemAudioWanted ? .on : .off
         menu.addItem(sysAudio)
+
+        let devMenuItem = NSMenuItem(title: "🎧 录音设备", action: nil, keyEquivalent: "")
+        let devSubmenu = NSMenu(title: "录音设备")
+        let devices = recorder.availableAudioInputDevices()
+        let defaultName = devices.first(where: { $0.isDefault })?.name ?? ""
+        let defaultTitle = defaultName.isEmpty ? "系统默认（未检测到设备）" : "系统默认（\(defaultName)）"
+        let defaultItem = NSMenuItem(title: defaultTitle, action: #selector(selectMicDevice(_:)), keyEquivalent: "")
+        defaultItem.target = self
+        defaultItem.representedObject = ""
+        defaultItem.state = recorder.selectedMicDeviceID.isEmpty ? .on : .off
+        defaultItem.isEnabled = !recorder.isRecording && !recorder.isStarting && !recorder.isStopping
+        devSubmenu.addItem(defaultItem)
+        if !devices.isEmpty {
+            devSubmenu.addItem(.separator())
+            for d in devices {
+                let title = d.isDefault ? "\(d.name)（系统默认）" : d.name
+                let mi = NSMenuItem(title: title, action: #selector(selectMicDevice(_:)), keyEquivalent: "")
+                mi.target = self
+                mi.representedObject = d.id
+                mi.state = (recorder.selectedMicDeviceID == d.id) ? .on : .off
+                mi.isEnabled = !recorder.isRecording && !recorder.isStarting && !recorder.isStopping
+                devSubmenu.addItem(mi)
+            }
+        }
+        devMenuItem.submenu = devSubmenu
+        menu.addItem(devMenuItem)
         let cursor = NSMenuItem(title: "🖱 录制鼠标轨迹", action: #selector(toggleCursor(_:)), keyEquivalent: "")
         cursor.target = self
         cursor.state = recorder.showCursor ? .on : .off
@@ -523,7 +671,28 @@ final class AppCoordinator: NSObject {
         }
         let toggleTitle = (panelController?.displayMode == .toolbar) ? "🪟 切换为完整面板" : "▬ 切换为单行工具栏"
         addItem(toggleTitle, #selector(togglePanelMode))
-        addItem("📂 打开保存文件夹", #selector(openFolder))
+        let prompterItem = NSMenuItem(title: "📝 提示稿    ⇧⌘P", action: #selector(togglePrompter), keyEquivalent: "")
+        prompterItem.target = self
+        prompterItem.state = prompter.isVisible ? .on : .off
+        menu.addItem(prompterItem)
+
+        let folderMenuItem = NSMenuItem(title: "📂 保存文件夹", action: nil, keyEquivalent: "")
+        let folderSubmenu = NSMenu(title: "保存文件夹")
+        let cfgItem = NSMenuItem(title: "⚙️ 保存文件夹设置…", action: #selector(openFolderSettings), keyEquivalent: "")
+        cfgItem.target = self
+        folderSubmenu.addItem(cfgItem)
+        folderSubmenu.addItem(.separator())
+        let shotDirItem = NSMenuItem(title: "📷 打开截图文件夹", action: #selector(openScreenshotFolder), keyEquivalent: "")
+        shotDirItem.target = self
+        folderSubmenu.addItem(shotDirItem)
+        let vidDirItem = NSMenuItem(title: "🎬 打开视频文件夹", action: #selector(openVideoFolder), keyEquivalent: "")
+        vidDirItem.target = self
+        folderSubmenu.addItem(vidDirItem)
+        let audDirItem = NSMenuItem(title: "🎙 打开音频文件夹", action: #selector(openAudioFolder), keyEquivalent: "")
+        audDirItem.target = self
+        folderSubmenu.addItem(audDirItem)
+        folderMenuItem.submenu = folderSubmenu
+        menu.addItem(folderMenuItem)
         menu.addItem(.separator())
         addItem("🧪 语音自检（录 3.5 秒验证声音）", #selector(runVoiceCheck))
         menu.addItem(.separator())
@@ -550,5 +719,11 @@ final class AppCoordinator: NSObject {
             button.contentTintColor = nil
         }
         panelController?.refreshTimer()
+        prompter.refreshTimer(
+            startedAt: recorder.startedAt,
+            isRecording: recorder.isRecording,
+            isStarting: recorder.isStarting,
+            isStopping: recorder.isStopping
+        )
     }
 }

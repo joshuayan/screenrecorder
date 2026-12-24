@@ -43,7 +43,7 @@ enum Screenshotter {
 
         let rep = NSBitmapImageRep(cgImage: image)
         guard let data = rep.representation(using: .png, properties: [:]) else { return nil }
-        let url = OutputStore.uniqueURL(prefix: "Shot", ext: "png")
+        let url = OutputStore.uniqueURL(prefix: "Shot", ext: "png", kind: .screenshot)
         do {
             try data.write(to: url)
             return url

@@ -1,17 +1,17 @@
-use crate::config::unique_output_path;
+use crate::config::unique_output_path_in;
 use image::RgbaImage;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use xcap::{Monitor, Window};
 
-pub fn save_rgba_png(image: &RgbaImage) -> Result<PathBuf, String> {
-    let path = unique_output_path("Shot", "png");
+pub fn save_rgba_png(image: &RgbaImage, dir: &Path) -> Result<PathBuf, String> {
+    let path = unique_output_path_in(dir, "Shot", "png");
     image
         .save(&path)
         .map_err(|e| format!("保存截图失败：{e}"))?;
     Ok(path)
 }
 
-pub fn capture_fullscreen(monitor_id: Option<u32>) -> Result<PathBuf, String> {
+pub fn capture_fullscreen(monitor_id: Option<u32>, dir: &Path) -> Result<PathBuf, String> {
     let monitors = Monitor::all().map_err(|e| format!("枚举显示器失败：{e}"))?;
     let target = if let Some(id) = monitor_id {
         monitors
@@ -30,10 +30,16 @@ pub fn capture_fullscreen(monitor_id: Option<u32>) -> Result<PathBuf, String> {
     let image = target
         .capture_image()
         .map_err(|e| format!("截取屏幕失败：{e}"))?;
-    save_rgba_png(&image)
+    save_rgba_png(&image, dir)
 }
 
-pub fn capture_region(x: i32, y: i32, width: u32, height: u32) -> Result<PathBuf, String> {
+pub fn capture_region(
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    dir: &Path,
+) -> Result<PathBuf, String> {
     if width < 8 || height < 8 {
         return Err("选区过小".to_string());
     }
@@ -53,10 +59,10 @@ pub fn capture_region(x: i32, y: i32, width: u32, height: u32) -> Result<PathBuf
     let image = target
         .capture_region(rel_x, rel_y, width, height)
         .map_err(|e| format!("区域截图失败：{e}"))?;
-    save_rgba_png(&image)
+    save_rgba_png(&image, dir)
 }
 
-pub fn capture_window(window_id: u32) -> Result<PathBuf, String> {
+pub fn capture_window(window_id: u32, dir: &Path) -> Result<PathBuf, String> {
     let windows = Window::all().map_err(|e| format!("枚举窗口失败：{e}"))?;
     let target = windows
         .into_iter()
@@ -65,5 +71,5 @@ pub fn capture_window(window_id: u32) -> Result<PathBuf, String> {
     let image = target
         .capture_image()
         .map_err(|e| format!("截取窗口失败：{e}"))?;
-    save_rgba_png(&image)
+    save_rgba_png(&image, dir)
 }

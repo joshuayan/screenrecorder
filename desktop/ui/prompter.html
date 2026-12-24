@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>提示稿 · ScreenRecorder</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div id="prompter-root" class="prompter-page">
+    <header class="prompter-top">
+      <span id="pr-timer" class="pr-timer">00:00</span>
+      <button id="pr-rec" class="btn btn-small" title="开始/停止纯录音 (Ctrl/Cmd+Shift+U)">🎙 开始录音</button>
+      <button id="pr-scroll" class="btn btn-small" title="开始或暂停自动滚动">▶ 自动滚动</button>
+      <button id="pr-top" class="btn btn-small" title="回到顶部">⤴ 回顶部</button>
+      <button id="pr-import" class="btn btn-small" title="导入 .txt / .md 提示稿">📂 导入</button>
+      <button id="pr-clear" class="btn btn-small subtle" title="清空内容">清空</button>
+      <input id="pr-file" type="file" accept=".txt,.md,text/plain,text/markdown" class="hidden" />
+    </header>
+
+    <textarea
+      id="pr-text"
+      class="prompter-editor"
+      placeholder="在此输入或粘贴提示稿，或点击上方「导入」加载 .txt / .md 文件…"
+      spellcheck="false"
+    ></textarea>
+
+    <footer class="prompter-bottom">
+      <div class="pr-control">
+        <span>字号</span>
+        <input id="pr-font" type="range" min="14" max="40" value="22" />
+        <span id="pr-font-label" class="pr-val">22px</span>
+      </div>
+      <div class="pr-control">
+        <span>速度</span>
+        <input id="pr-speed" type="range" min="10" max="120" value="36" />
+        <span id="pr-speed-label" class="pr-val">36</span>
+      </div>
+      <div class="pr-control">
+        <span>透明</span>
+        <input id="pr-opacity" type="range" min="45" max="100" value="94" />
+        <span id="pr-opacity-label" class="pr-val">94%</span>
+      </div>
+      <label class="pr-check">
+        <input id="pr-auto-scroll" type="checkbox" checked />
+        <span>随录音滚动</span>
+      </label>
+    </footer>
+  </div>
+
+  <script src="prompter.js"></script>
+</body>
+</html>

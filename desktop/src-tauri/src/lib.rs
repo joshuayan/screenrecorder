@@ -6,7 +6,7 @@ mod recorder;
 mod screenshot;
 
 use catalog::TargetCatalog;
-use config::{load_settings, output_dir, AppSettings};
+use config::{load_settings, output_dir, AppSettings, OutputKind};
 use recorder::{CaptureTarget, RecorderManager, RecordingSnapshot};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
@@ -16,6 +16,7 @@ use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindowBuilder,
     WindowEvent,
 };
+use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 use tauri_plugin_opener::OpenerExt;
 
@@ -92,32 +93,39 @@ fn trigger_stop_async(app: &AppHandle) {
 
 fn perform_screenshot(app: &AppHandle) -> Result<String, String> {
     let state = app.state::<AppState>();
-    let (active_target, frame) = {
+    let (active_target, frame, shot_dir) = {
         let Ok(guard) = state.manager.lock() else {
             return Err("状态锁不可用".to_string());
         };
-        (guard.active_target(), guard.snapshot_current_frame())
+        (
+            guard.active_target(),
+            guard.snapshot_current_frame(),
+            guard.resolved_output_dir(OutputKind::Screenshot),
+        )
     };
 
     let path = if let Some(img) = frame {
-        screenshot::save_rgba_png(&img)?
+        screenshot::save_rgba_png(&img, &shot_dir)?
     } else if let Some(target) = active_target {
         match target {
-            CaptureTarget::Fullscreen { monitor_id } => screenshot::capture_fullscreen(monitor_id)?,
+            CaptureTarget::Fullscreen { monitor_id } => {
+                screenshot::capture_fullscreen(monitor_id, &shot_dir)?
+            }
             CaptureTarget::Region {
                 x,
                 y,
                 width,
                 height,
-            } => screenshot::capture_region(x, y, width, height)?,
+            } => screenshot::capture_region(x, y, width, height, &shot_dir)?,
             CaptureTarget::Window { window_id, .. }
             | CaptureTarget::Application {
                 primary_window_id: window_id,
                 ..
-            } => screenshot::capture_window(window_id)?,
+            } => screenshot::capture_window(window_id, &shot_dir)?,
+            CaptureTarget::AudioOnly { .. } => screenshot::capture_fullscreen(None, &shot_dir)?,
         }
     } else {
-        screenshot::capture_fullscreen(None)?
+        screenshot::capture_fullscreen(None, &shot_dir)?
     };
 
     let file_name = path
@@ -187,6 +195,63 @@ fn open_overlay(app: &AppHandle, mode: &str) {
     }
 }
 
+fn open_or_toggle_prompter(app: &AppHandle, force_show: bool) {
+    if let Some(win) = app.get_webview_window("prompter") {
+        let visible = win.is_visible().unwrap_or(false);
+        if force_show || !visible {
+            let _ = win.show();
+            let _ = win.set_focus();
+        } else {
+            let _ = win.hide();
+        }
+        return;
+    }
+
+    let (x, y) = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| {
+            let scale = m.scale_factor();
+            let pos = m.position().to_logical::<f64>(scale);
+            let size = m.size().to_logical::<f64>(scale);
+            (pos.x + (size.width - 540.0) / 2.0, pos.y + 36.0)
+        })
+        .unwrap_or((240.0, 48.0));
+
+    if let Ok(win) =
+        WebviewWindowBuilder::new(app, "prompter", WebviewUrl::App("prompter.html".into()))
+            .title("提示稿 · ScreenRecorder")
+            .inner_size(540.0, 400.0)
+            .min_inner_size(400.0, 260.0)
+            .resizable(true)
+            .always_on_top(true)
+            .position(x, y)
+            .build()
+    {
+        let _ = win.set_focus();
+    }
+}
+
+fn open_or_focus_folder_settings(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("folders") {
+        let _ = win.show();
+        let _ = win.set_focus();
+        return;
+    }
+    if let Ok(win) =
+        WebviewWindowBuilder::new(app, "folders", WebviewUrl::App("folders.html".into()))
+            .title("保存文件夹设置")
+            .inner_size(540.0, 316.0)
+            .resizable(false)
+            .always_on_top(true)
+            .center()
+            .build()
+    {
+        let _ = win.set_focus();
+    }
+}
+
 fn apply_window_mode(app: &AppHandle, mode: &str) {
     let Some(win) = app.get_webview_window("main") else {
         return;
@@ -194,19 +259,19 @@ fn apply_window_mode(app: &AppHandle, mode: &str) {
     if mode == "toolbar" {
         let _ = win.set_decorations(false);
         let _ = win.set_always_on_top(true);
-        let _ = win.set_size(LogicalSize::new(820.0, 52.0));
+        let _ = win.set_size(LogicalSize::new(930.0, 52.0));
         if let Ok(Some(monitor)) = win.current_monitor() {
             let scale = monitor.scale_factor();
             let mpos = monitor.position().to_logical::<f64>(scale);
             let msize = monitor.size().to_logical::<f64>(scale);
-            let x = mpos.x + (msize.width - 820.0) / 2.0;
+            let x = mpos.x + (msize.width - 930.0) / 2.0;
             let y = mpos.y + 24.0;
             let _ = win.set_position(LogicalPosition::new(x, y));
         }
     } else {
         let _ = win.set_decorations(true);
         let _ = win.set_always_on_top(true);
-        let _ = win.set_size(LogicalSize::new(440.0, 560.0));
+        let _ = win.set_size(LogicalSize::new(440.0, 668.0));
         let _ = win.center();
     }
 }
@@ -290,12 +355,112 @@ fn quit_app(app: AppHandle) {
     }
 }
 
+fn parse_output_kind(kind: &str) -> OutputKind {
+    match kind {
+        "screenshot" => OutputKind::Screenshot,
+        "audio" => OutputKind::Audio,
+        _ => OutputKind::Video,
+    }
+}
+
 #[tauri::command]
 fn open_output_folder(app: AppHandle) -> Result<(), String> {
-    let dir = output_dir();
+    let state = app.state::<AppState>();
+    let dir = state
+        .manager
+        .lock()
+        .map(|g| g.resolved_output_dir(OutputKind::Video))
+        .unwrap_or_else(|_| output_dir());
     app.opener()
         .open_path(dir.to_string_lossy().as_ref(), None::<&str>)
         .map_err(|e| format!("打开目录失败：{e}"))
+}
+
+#[tauri::command]
+fn open_folder_settings(app: AppHandle) {
+    open_or_focus_folder_settings(&app);
+}
+
+#[tauri::command]
+fn open_output_folder_kind(app: AppHandle, kind: String) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let parsed = parse_output_kind(&kind);
+    let dir = state
+        .manager
+        .lock()
+        .map(|g| g.resolved_output_dir(parsed))
+        .unwrap_or_else(|_| output_dir());
+    app.opener()
+        .open_path(dir.to_string_lossy().as_ref(), None::<&str>)
+        .map_err(|e| format!("打开目录失败：{e}"))
+}
+
+#[tauri::command]
+fn set_output_dirs(
+    app: AppHandle,
+    screenshot_dir: String,
+    video_dir: String,
+    audio_dir: String,
+) -> RecordingSnapshot {
+    let state = app.state::<AppState>();
+    let snapshot = {
+        let mut guard = state.manager.lock().expect("state lock");
+        guard.set_output_dirs(screenshot_dir, video_dir, audio_dir);
+        guard.snapshot()
+    };
+    emit_state(&app);
+    snapshot
+}
+
+#[tauri::command]
+async fn pick_output_folder(
+    app: AppHandle,
+    kind: String,
+) -> Result<Option<RecordingSnapshot>, String> {
+    let parsed = parse_output_kind(&kind);
+    let current_dir = {
+        let state = app.state::<AppState>();
+        state
+            .manager
+            .lock()
+            .map(|g| g.resolved_output_dir(parsed))
+            .unwrap_or_else(|_| output_dir())
+    };
+    let title = match parsed {
+        OutputKind::Screenshot => "选择截图保存文件夹",
+        OutputKind::Video => "选择视频保存文件夹",
+        OutputKind::Audio => "选择音频保存文件夹",
+    };
+
+    let picked = app
+        .dialog()
+        .file()
+        .set_title(title)
+        .set_directory(current_dir)
+        .blocking_pick_folder();
+
+    let Some(file_path) = picked else {
+        return Ok(None);
+    };
+    let path = file_path
+        .into_path()
+        .map_err(|e| format!("无法解析所选目录：{e}"))?;
+    let path_str = path.to_string_lossy().to_string();
+
+    let snapshot = {
+        let state = app.state::<AppState>();
+        let mut guard = state.manager.lock().expect("state lock");
+        let cur = guard.settings();
+        let (shot, vid, aud) = match parsed {
+            OutputKind::Screenshot => (path_str, cur.video_dir, cur.audio_dir),
+            OutputKind::Video => (cur.screenshot_dir, path_str, cur.audio_dir),
+            OutputKind::Audio => (cur.screenshot_dir, cur.video_dir, path_str),
+        };
+        guard.set_output_dirs(shot, vid, aud);
+        guard.snapshot()
+    };
+    emit_state(&app);
+    Ok(Some(snapshot))
 }
 
 #[tauri::command]
@@ -347,7 +512,15 @@ fn confirm_region_selection(app: AppHandle, region: Option<RegionPayload>) -> Re
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(220));
         if mode == "screenshot" {
-            match screenshot::capture_region(r.x, r.y, r.width, r.height) {
+            let shot_dir = {
+                let state = app_clone.state::<AppState>();
+                state
+                    .manager
+                    .lock()
+                    .map(|g| g.resolved_output_dir(OutputKind::Screenshot))
+                    .unwrap_or_else(|_| output_dir())
+            };
+            match screenshot::capture_region(r.x, r.y, r.width, r.height, &shot_dir) {
                 Ok(path) => {
                     let name = path
                         .file_name()
@@ -427,6 +600,74 @@ fn start_application(
 }
 
 #[tauri::command]
+fn start_audio_only(app: AppHandle) -> Result<(), String> {
+    let (device_name, has_prompter) = {
+        let state = app.state::<AppState>();
+        let guard = state.manager.lock().expect("state lock");
+        let snap = guard.snapshot();
+        let dev = if snap.settings.mic_wanted && snap.mic_available {
+            snap.mic_name
+        } else {
+            String::new()
+        };
+        let has_text = !snap.settings.prompter_text.trim().is_empty();
+        (dev, has_text)
+    };
+    let res = start_capture_with_target(&app, CaptureTarget::AudioOnly { device_name });
+    if res.is_ok() && has_prompter {
+        open_or_toggle_prompter(&app, true);
+    }
+    res
+}
+
+#[tauri::command]
+fn set_mic_device(app: AppHandle, device: String) -> RecordingSnapshot {
+    let state = app.state::<AppState>();
+    let snapshot = {
+        let mut guard = state.manager.lock().expect("state lock");
+        guard.set_mic_device(device);
+        guard.snapshot()
+    };
+    emit_state(&app);
+    snapshot
+}
+
+#[tauri::command]
+fn refresh_audio_devices(app: AppHandle) -> RecordingSnapshot {
+    emit_state(&app);
+    get_state(app)
+}
+
+#[tauri::command]
+fn toggle_prompter(app: AppHandle) {
+    open_or_toggle_prompter(&app, false);
+}
+
+#[tauri::command]
+fn show_prompter(app: AppHandle) {
+    open_or_toggle_prompter(&app, true);
+}
+
+#[tauri::command]
+fn update_prompter(
+    app: AppHandle,
+    text: String,
+    font_size: u32,
+    scroll_speed: u32,
+    opacity: f32,
+    auto_scroll: bool,
+) -> RecordingSnapshot {
+    let state = app.state::<AppState>();
+    let snapshot = {
+        let mut guard = state.manager.lock().expect("state lock");
+        guard.update_prompter(text, font_size, scroll_speed, opacity, auto_scroll);
+        guard.snapshot()
+    };
+    emit_state(&app);
+    snapshot
+}
+
+#[tauri::command]
 fn stop_recording(app: AppHandle) {
     trigger_stop_async(&app);
 }
@@ -476,26 +717,36 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let start_full = MenuItemBuilder::with_id("full", "全屏录制 (Ctrl/Cmd+Shift+R)").build(app)?;
     let start_region = MenuItemBuilder::with_id("region", "区域录制… (Ctrl/Cmd+Shift+A)").build(app)?;
     let start_app = MenuItemBuilder::with_id("app", "应用录制… (Ctrl/Cmd+Shift+W)").build(app)?;
+    let start_audio = MenuItemBuilder::with_id("audio", "只录音 (Ctrl/Cmd+Shift+U)").build(app)?;
     let stop = MenuItemBuilder::with_id("stop", "停止录制").build(app)?;
     let shot = MenuItemBuilder::with_id("shot", "截图 (Ctrl/Cmd+Shift+S)").build(app)?;
     let shot_region = MenuItemBuilder::with_id("shot_region", "区域截图… (Ctrl/Cmd+Shift+X)").build(app)?;
+    let prompter = MenuItemBuilder::with_id("prompter", "提示稿 (Ctrl/Cmd+Shift+P)").build(app)?;
     let toggle_mode = MenuItemBuilder::with_id("toggle_mode", "切换完整面板 / 单行工具栏").build(app)?;
     let show = MenuItemBuilder::with_id("show", "显示主界面").build(app)?;
-    let folder = MenuItemBuilder::with_id("folder", "打开保存文件夹").build(app)?;
+    let folder_settings = MenuItemBuilder::with_id("folder_settings", "保存文件夹设置…").build(app)?;
+    let folder_shot = MenuItemBuilder::with_id("folder_shot", "打开截图文件夹").build(app)?;
+    let folder_video = MenuItemBuilder::with_id("folder_video", "打开视频文件夹").build(app)?;
+    let folder_audio = MenuItemBuilder::with_id("folder_audio", "打开音频文件夹").build(app)?;
     let quit = MenuItemBuilder::with_id("quit", "退出录屏工具").build(app)?;
 
     let menu = MenuBuilder::new(app)
         .item(&start_full)
         .item(&start_region)
         .item(&start_app)
+        .item(&start_audio)
         .item(&stop)
         .item(&PredefinedMenuItem::separator(app)?)
         .item(&shot)
         .item(&shot_region)
         .item(&PredefinedMenuItem::separator(app)?)
         .item(&show)
+        .item(&prompter)
         .item(&toggle_mode)
-        .item(&folder)
+        .item(&folder_settings)
+        .item(&folder_shot)
+        .item(&folder_video)
+        .item(&folder_audio)
         .item(&PredefinedMenuItem::separator(app)?)
         .item(&quit)
         .build()?;
@@ -524,6 +775,20 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             }
             "region" => open_overlay(app, "record"),
             "app" => open_or_focus_picker(app),
+            "audio" => {
+                let is_rec = app
+                    .state::<AppState>()
+                    .manager
+                    .lock()
+                    .map(|g| g.is_recording())
+                    .unwrap_or(false);
+                if is_rec {
+                    trigger_stop_async(app);
+                } else {
+                    let _ = start_audio_only(app.clone());
+                }
+            }
+            "prompter" => open_or_toggle_prompter(app, false),
             "stop" => trigger_stop_async(app),
             "shot" => {
                 let _ = perform_screenshot(app);
@@ -553,11 +818,15 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                     let _ = win.set_focus();
                 }
             }
-            "folder" => {
-                let dir = output_dir();
-                let _ = app
-                    .opener()
-                    .open_path(dir.to_string_lossy().as_ref(), None::<&str>);
+            "folder_settings" => open_or_focus_folder_settings(app),
+            "folder_shot" => {
+                let _ = open_output_folder_kind(app.clone(), "screenshot".to_string());
+            }
+            "folder_video" => {
+                let _ = open_output_folder_kind(app.clone(), "video".to_string());
+            }
+            "folder_audio" => {
+                let _ = open_output_folder_kind(app.clone(), "audio".to_string());
             }
             "quit" => quit_app(app.clone()),
             _ => {}
@@ -576,6 +845,8 @@ fn setup_shortcuts(app: &AppHandle) {
         (Shortcut::new(Some(mods), Code::KeyR), "full"),
         (Shortcut::new(Some(mods), Code::KeyA), "region"),
         (Shortcut::new(Some(mods), Code::KeyW), "app"),
+        (Shortcut::new(Some(mods), Code::KeyU), "audio"),
+        (Shortcut::new(Some(mods), Code::KeyP), "prompter"),
         (Shortcut::new(Some(mods), Code::KeyS), "shot"),
         (Shortcut::new(Some(mods), Code::KeyX), "shot_region"),
         (Shortcut::new(Some(mods), Code::KeyM), "mic"),
@@ -619,6 +890,16 @@ fn setup_shortcuts(app: &AppHandle) {
                             open_or_focus_picker(app);
                         }
                     }
+                    "audio" => {
+                        if is_rec {
+                            trigger_stop_async(app);
+                        } else {
+                            let _ = start_audio_only(app.clone());
+                        }
+                    }
+                    "prompter" => {
+                        open_or_toggle_prompter(app, false);
+                    }
                     "shot" => {
                         let _ = perform_screenshot(app);
                     }
@@ -646,6 +927,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(state)
         .invoke_handler(tauri::generate_handler![
@@ -657,6 +939,10 @@ pub fn run() {
             show_main_window,
             quit_app,
             open_output_folder,
+            open_folder_settings,
+            open_output_folder_kind,
+            set_output_dirs,
+            pick_output_folder,
             list_targets,
             open_app_picker,
             open_region_overlay,
@@ -665,6 +951,12 @@ pub fn run() {
             start_fullscreen,
             start_window,
             start_application,
+            start_audio_only,
+            set_mic_device,
+            refresh_audio_devices,
+            toggle_prompter,
+            show_prompter,
+            update_prompter,
             stop_recording,
             take_screenshot,
             toggle_mic,

@@ -66,6 +66,7 @@ function render(state) {
   el("btn-full").disabled = busy;
   el("btn-region").disabled = busy;
   el("btn-app").disabled = busy;
+  el("btn-audio").disabled = busy;
   el("btn-stop").disabled = !state.is_recording;
   el("btn-shot-region").disabled = busy;
   el("btn-shot-label").textContent = state.is_recording ? "截取当前" : "全屏截图";
@@ -74,6 +75,7 @@ function render(state) {
   el("tb-full").classList.toggle("hidden", state.is_recording);
   el("tb-region").classList.toggle("hidden", state.is_recording);
   el("tb-app").classList.toggle("hidden", state.is_recording);
+  el("tb-audio").classList.toggle("hidden", state.is_recording);
   el("tb-stop").classList.toggle("hidden", !state.is_recording);
   el("tb-target").classList.toggle("hidden", !state.is_recording);
   el("tb-target").textContent = state.target_short || "";
@@ -115,6 +117,32 @@ function render(state) {
   el("tb-cursor").classList.toggle("active", s.show_cursor);
   el("tb-cursor-label").textContent = s.show_cursor ? "录鼠标" : "隐鼠标";
 
+  // Audio input device dropdown
+  const select = el("sel-mic-device");
+  const devices = Array.isArray(state.input_devices) ? state.input_devices : [];
+  const defaultDev = devices.find((d) => d.is_default);
+  const optionsSignature = JSON.stringify(devices.map((d) => `${d.id}|${d.name}|${d.is_default}`));
+  if (select.dataset.sig !== optionsSignature) {
+    select.innerHTML = "";
+    const defOpt = document.createElement("option");
+    defOpt.value = "";
+    defOpt.textContent = defaultDev
+      ? `系统默认（${defaultDev.name}）`
+      : "系统默认（未检测到设备）";
+    select.appendChild(defOpt);
+    for (const d of devices) {
+      const opt = document.createElement("option");
+      opt.value = d.id;
+      opt.textContent = d.is_default ? `${d.name}（系统默认）` : d.name;
+      select.appendChild(opt);
+    }
+    select.dataset.sig = optionsSignature;
+  }
+  const hasSelected = devices.some((d) => d.id === s.mic_device);
+  select.value = s.mic_device && hasSelected ? s.mic_device : "";
+  select.disabled = busy || devices.length === 0;
+  el("btn-refresh-audio").disabled = busy;
+
   el("mix-summary").textContent = `当前：${state.audio_summary}`;
   el("panel-result").textContent = state.last_result || "就绪";
 
@@ -139,20 +167,27 @@ function bindControls() {
   el("btn-full").addEventListener("click", () => callSafe("start_fullscreen"));
   el("btn-region").addEventListener("click", () => callSafe("open_region_overlay", { mode: "record" }));
   el("btn-app").addEventListener("click", () => callSafe("open_app_picker"));
+  el("btn-audio").addEventListener("click", () => callSafe("start_audio_only"));
   el("btn-stop").addEventListener("click", () => callSafe("stop_recording"));
   el("btn-shot").addEventListener("click", () => callSafe("take_screenshot"));
   el("btn-shot-region").addEventListener("click", () => callSafe("open_region_overlay", { mode: "screenshot" }));
+  el("btn-prompter").addEventListener("click", () => callSafe("toggle_prompter"));
   el("btn-to-toolbar").addEventListener("click", () => callSafe("set_display_mode", { mode: "toolbar" }));
-  el("btn-folder").addEventListener("click", () => callSafe("open_output_folder"));
+  el("btn-folder-settings").addEventListener("click", () => callSafe("open_folder_settings"));
+  el("btn-open-shot").addEventListener("click", () => callSafe("open_output_folder_kind", { kind: "screenshot" }));
+  el("btn-open-video").addEventListener("click", () => callSafe("open_output_folder_kind", { kind: "video" }));
+  el("btn-open-audio").addEventListener("click", () => callSafe("open_output_folder_kind", { kind: "audio" }));
   el("btn-minimize").addEventListener("click", () => callSafe("minimize_to_tray"));
   el("btn-quit").addEventListener("click", () => callSafe("quit_app"));
 
   el("tb-full").addEventListener("click", () => callSafe("start_fullscreen"));
   el("tb-region").addEventListener("click", () => callSafe("open_region_overlay", { mode: "record" }));
   el("tb-app").addEventListener("click", () => callSafe("open_app_picker"));
+  el("tb-audio").addEventListener("click", () => callSafe("start_audio_only"));
   el("tb-stop").addEventListener("click", () => callSafe("stop_recording"));
   el("tb-shot").addEventListener("click", () => callSafe("take_screenshot"));
   el("tb-cursor").addEventListener("click", () => callSafe("toggle_cursor"));
+  el("tb-prompter").addEventListener("click", () => callSafe("toggle_prompter"));
   el("tb-expand").addEventListener("click", () => callSafe("set_display_mode", { mode: "panel" }));
   el("tb-minimize").addEventListener("click", () => callSafe("minimize_to_tray"));
   el("tb-quit").addEventListener("click", () => callSafe("quit_app"));
@@ -162,6 +197,10 @@ function bindControls() {
   el("sw-sys").addEventListener("change", () => callSafe("toggle_system_audio"));
   el("tb-sw-sys").addEventListener("change", () => callSafe("toggle_system_audio"));
   el("sw-cursor").addEventListener("change", () => callSafe("toggle_cursor"));
+  el("sel-mic-device").addEventListener("change", (e) => {
+    callSafe("set_mic_device", { device: e.target.value });
+  });
+  el("btn-refresh-audio").addEventListener("click", () => callSafe("refresh_audio_devices"));
 
   const onVolumeInput = () => {
     const mic = Number(el("vol-mic").value) / 100;
