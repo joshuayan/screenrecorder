@@ -543,6 +543,12 @@ final class AppCoordinator: NSObject {
         refreshUI()
     }
 
+    @objc func toggleToolbarHideFromCapture() {
+        guard !overlay.isActive else { NSSound.beep(); return }
+        panelController?.toggleToolbarHideFromCapture()
+        refreshUI()
+    }
+
     /// 菜单栏「退出」。注意不能把菜单项 action 直接绑到 NSApplication.terminate(_:)：
     /// 菜单项 target 是本对象，若目标不响应该选择器，点击将静默无效（曾导致无法退出）。
     @objc func quitApp() {
@@ -669,8 +675,12 @@ final class AppCoordinator: NSObject {
             let showTitle = (panelController?.displayMode == .toolbar) ? "▬ 显示工具栏" : "🪟 显示控制面板"
             addItem(showTitle, #selector(showPanel))
         }
-        let toggleTitle = (panelController?.displayMode == .toolbar) ? "🪟 切换为完整面板" : "▬ 切换为单行工具栏"
+        let toggleTitle = (panelController?.displayMode == .toolbar) ? "🪟 切换为完整面板" : "▬ 切换为精简工具栏"
         addItem(toggleTitle, #selector(togglePanelMode))
+        let hideTbItem = NSMenuItem(title: "🙈 录屏隐藏工具栏", action: #selector(toggleToolbarHideFromCapture), keyEquivalent: "")
+        hideTbItem.target = self
+        hideTbItem.state = (panelController?.hideToolbarFromCapture ?? true) ? .on : .off
+        menu.addItem(hideTbItem)
         let prompterItem = NSMenuItem(title: "📝 提示稿    ⇧⌘P", action: #selector(togglePrompter), keyEquivalent: "")
         prompterItem.target = self
         prompterItem.state = prompter.isVisible ? .on : .off

@@ -31,6 +31,9 @@ pub struct AppSettings {
     pub screenshot_dir: String,
     pub video_dir: String,
     pub audio_dir: String,
+    pub toolbar_orientation: String,
+    pub toolbar_dock_edge: String,
+    pub toolbar_auto_hide: bool,
 }
 
 impl Default for AppSettings {
@@ -51,12 +54,24 @@ impl Default for AppSettings {
             screenshot_dir: String::new(),
             video_dir: String::new(),
             audio_dir: String::new(),
+            toolbar_orientation: "horizontal".to_string(),
+            toolbar_dock_edge: "none".to_string(),
+            toolbar_auto_hide: true,
         }
     }
 }
 
 impl AppSettings {
     pub fn normalized(&self) -> Self {
+        let toolbar_orientation = if self.toolbar_orientation == "vertical" {
+            "vertical".to_string()
+        } else {
+            "horizontal".to_string()
+        };
+        let toolbar_dock_edge = match self.toolbar_dock_edge.as_str() {
+            "left" | "right" | "top" => self.toolbar_dock_edge.clone(),
+            _ => "none".to_string(),
+        };
         Self {
             display_mode: if self.display_mode == "toolbar" {
                 "toolbar".to_string()
@@ -77,6 +92,9 @@ impl AppSettings {
             screenshot_dir: self.screenshot_dir.trim().to_string(),
             video_dir: self.video_dir.trim().to_string(),
             audio_dir: self.audio_dir.trim().to_string(),
+            toolbar_orientation,
+            toolbar_dock_edge,
+            toolbar_auto_hide: self.toolbar_auto_hide,
         }
     }
 
@@ -273,6 +291,9 @@ mod tests {
             screenshot_dir: "  /tmp/shots  ".to_string(),
             video_dir: "  /tmp/videos  ".to_string(),
             audio_dir: "  /tmp/audio  ".to_string(),
+            toolbar_orientation: "bad".to_string(),
+            toolbar_dock_edge: "bottom".to_string(),
+            toolbar_auto_hide: false,
         }
         .normalized();
         assert_eq!(s.display_mode, "panel");
@@ -285,6 +306,9 @@ mod tests {
         assert_eq!(s.screenshot_dir, "/tmp/shots");
         assert_eq!(s.video_dir, "/tmp/videos");
         assert_eq!(s.audio_dir, "/tmp/audio");
+        assert_eq!(s.toolbar_orientation, "horizontal");
+        assert_eq!(s.toolbar_dock_edge, "none");
+        assert!(!s.toolbar_auto_hide);
         assert_eq!(s.planned_audio_summary(true), "混音（麦克风+系统声）");
         assert_eq!(s.planned_audio_summary(false), "仅系统声");
     }

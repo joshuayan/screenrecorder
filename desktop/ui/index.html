@@ -136,77 +136,47 @@
     </footer>
   </main>
 
-  <!-- Single-Row Floating Toolbar View -->
+  <!-- Compact / Vertical / Edge-Dockable Floating Toolbar View -->
   <div id="toolbar-view" class="toolbar-view" data-tauri-drag-region>
-    <div class="tb-drag-grip" data-tauri-drag-region title="拖动工具栏">
-      <span></span><span></span><span></span>
-    </div>
     <span id="tb-timer" class="tb-timer" data-tauri-drag-region>00:00</span>
-    <div class="tb-sep"></div>
+    <div id="tb-sep-1" class="tb-sep"></div>
 
-    <button id="tb-full" class="tb-btn" title="全屏录制 (Ctrl/Cmd+Shift+R)">
-      <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
-      <span>全屏</span>
-    </button>
-    <button id="tb-region" class="tb-btn" title="区域录制 (Ctrl/Cmd+Shift+A)">
-      <svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="1.5" stroke-dasharray="3 2.5"/></svg>
-      <span>区域</span>
-    </button>
-    <button id="tb-app" class="tb-btn" title="应用/窗口录制 (Ctrl/Cmd+Shift+W)">
-      <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18"/></svg>
-      <span>应用</span>
+    <button id="tb-rec-menu" class="tb-btn" title="选择录屏方式（全屏/区域/应用）">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3.2" fill="currentColor" stroke="none"/></svg>
+      <span class="tb-label">录屏</span>
     </button>
     <button id="tb-audio" class="tb-btn" title="只录音 (Ctrl/Cmd+Shift+U)">
       <svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
-      <span>录音</span>
+      <span class="tb-label">录音</span>
     </button>
-
     <button id="tb-stop" class="tb-btn tb-danger hidden" title="停止录制">
       <svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none"/></svg>
-      <span>停止</span>
+      <span class="tb-label">停止</span>
     </button>
-    <span id="tb-target" class="tb-target hidden"></span>
-
     <button id="tb-shot" class="tb-btn" title="截图 (Ctrl/Cmd+Shift+S)">
       <svg viewBox="0 0 24 24"><path d="M4 8h3l2-2.5h6L17 8h3a1.5 1.5 0 0 1 1.5 1.5v8.5A1.5 1.5 0 0 1 20 19.5H4A1.5 1.5 0 0 1 2.5 18V9.5A1.5 1.5 0 0 1 4 8Z"/><circle cx="12" cy="13.5" r="3.2"/></svg>
-      <span>截图</span>
-    </button>
-
-    <label class="tb-switch" title="开关麦克风 (Ctrl/Cmd+Shift+M)">
-      <svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
-      <span>麦</span>
-      <input id="tb-sw-mic" type="checkbox" class="toggle mini" />
-    </label>
-
-    <label class="tb-switch" title="开关系统声音（双路混音）">
-      <svg viewBox="0 0 24 24"><path d="M4 10v4h4l5 4V6L8 10H4Z"/><path d="M16.5 8.5a5 5 0 0 1 0 7"/></svg>
-      <span>系统声</span>
-      <input id="tb-sw-sys" type="checkbox" class="toggle mini" />
-    </label>
-
-    <button id="tb-cursor" class="tb-btn" title="开/关鼠标轨迹录制">
-      <svg viewBox="0 0 24 24"><path d="M6 3l12 9-5.5 1.2L15 20l-2.5 1-2.5-6.8L6 17V3Z"/></svg>
-      <span id="tb-cursor-label">录鼠标</span>
+      <span class="tb-label">截图</span>
     </button>
     <button id="tb-prompter" class="tb-btn" title="打开/关闭提示稿 (Ctrl/Cmd+Shift+P)">
       <svg viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z"/><path d="M9 12h6M9 16h6"/></svg>
-      <span>提示稿</span>
+      <span class="tb-label">提示稿</span>
+    </button>
+    <button id="tb-settings" class="tb-btn" title="音频、鼠标、竖排停靠与自动缩小设置">
+      <svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 12h4M12 12h8M4 17h12"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="12" r="2"/><circle cx="18" cy="17" r="2"/></svg>
+      <span class="tb-label">设置</span>
     </button>
 
-    <div class="tb-sep"></div>
+    <div id="tb-sep-2" class="tb-sep"></div>
 
     <button id="tb-expand" class="tb-btn" title="展开完整面板">
       <svg viewBox="0 0 24 24"><path d="M7 15l5 5 5-5M7 9l5-5 5 5"/></svg>
-      <span>面板</span>
+      <span class="tb-label">面板</span>
     </button>
-    <button id="tb-minimize" class="tb-btn" title="最小化到托盘">
-      <svg viewBox="0 0 24 24"><path d="M5 12h14"/></svg>
-      <span>最小化</span>
-    </button>
-    <button id="tb-quit" class="tb-btn" title="退出应用">
-      <svg viewBox="0 0 24 24"><path d="M12 3v8"/><path d="M7.2 6.8a7 7 0 1 0 9.6 0"/></svg>
-      <span>退出</span>
-    </button>
+  </div>
+
+  <!-- Collapsed Edge Handle -->
+  <div id="edge-pill" class="edge-pill hidden" title="悬停或点击展开工具栏">
+    <span class="edge-pill-bar"></span>
   </div>
 
   <script src="app.js"></script>

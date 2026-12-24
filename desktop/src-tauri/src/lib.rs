@@ -9,8 +9,9 @@ use catalog::TargetCatalog;
 use config::{load_settings, output_dir, AppSettings, OutputKind};
 use recorder::{CaptureTarget, RecorderManager, RecordingSnapshot};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::menu::{MenuBuilder, MenuItemBuilder, PredefinedMenuItem};
+use tauri::menu::{CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindowBuilder,
@@ -23,6 +24,9 @@ use tauri_plugin_opener::OpenerExt;
 struct AppState {
     manager: Arc<Mutex<RecorderManager>>,
     overlay_mode: Arc<Mutex<String>>, // "record" or "screenshot"
+    toolbar_collapsed: Arc<AtomicBool>,
+    programmatic_move: Arc<AtomicBool>,
+    move_seq: Arc<AtomicU64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,15 +37,17 @@ struct RegionPayload {
     height: u32,
 }
 
-fn emit_state(app: &AppHandle) {
+fn current_snapshot(app: &AppHandle) -> Option<RecordingSnapshot> {
     let state = app.state::<AppState>();
-    let snapshot = {
-        let Ok(guard) = state.manager.lock() else {
-            return;
-        };
-        guard.snapshot()
-    };
-    let _ = app.emit("sr://state", snapshot);
+    let mut snapshot = state.manager.lock().ok()?.snapshot();
+    snapshot.toolbar_collapsed = state.toolbar_collapsed.load(Ordering::Relaxed);
+    Some(snapshot)
+}
+
+fn emit_state(app: &AppHandle) {
+    if let Some(snapshot) = current_snapshot(app) {
+        let _ = app.emit("sr://state", snapshot);
+    }
 }
 
 fn start_capture_with_target(app: &AppHandle, target: CaptureTarget) -> Result<(), String> {
@@ -56,6 +62,9 @@ fn start_capture_with_target(app: &AppHandle, target: CaptureTarget) -> Result<(
         };
         guard.start(target, on_auto_stop)
     };
+    if res.is_ok() {
+        apply_window_mode(app);
+    }
     emit_state(app);
     res.map(|_| ())
 }
@@ -87,6 +96,7 @@ fn trigger_stop_async(app: &AppHandle) {
                     .reveal_item_in_dir(path.to_string_lossy().as_ref());
             }
         }
+        apply_window_mode(&app_done);
         emit_state(&app_done);
     });
 }
@@ -252,27 +262,151 @@ fn open_or_focus_folder_settings(app: &AppHandle) {
     }
 }
 
-fn apply_window_mode(app: &AppHandle, mode: &str) {
+fn apply_window_mode(app: &AppHandle) {
     let Some(win) = app.get_webview_window("main") else {
         return;
     };
-    if mode == "toolbar" {
+    let state = app.state::<AppState>();
+    let (settings, is_recording) = {
+        let Ok(guard) = state.manager.lock() else {
+            return;
+        };
+        (guard.settings(), guard.is_recording())
+    };
+    let collapsed = state.toolbar_collapsed.load(Ordering::Relaxed);
+
+    state.programmatic_move.store(true, Ordering::Relaxed);
+
+    if settings.display_mode == "toolbar" {
         let _ = win.set_decorations(false);
         let _ = win.set_always_on_top(true);
-        let _ = win.set_size(LogicalSize::new(930.0, 52.0));
-        if let Ok(Some(monitor)) = win.current_monitor() {
+
+        let dock_edge = settings.toolbar_dock_edge.as_str();
+        let is_vertical = settings.toolbar_orientation == "vertical";
+        let should_collapse = collapsed && dock_edge != "none" && settings.toolbar_auto_hide;
+        let (w, h) = if should_collapse {
+            if dock_edge == "top" {
+                (88.0, 12.0)
+            } else {
+                (12.0, 88.0)
+            }
+        } else if is_vertical {
+            if is_recording {
+                (50.0, 156.0)
+            } else {
+                (50.0, 300.0)
+            }
+        } else if is_recording {
+            (210.0, 44.0)
+        } else {
+            (436.0, 46.0)
+        };
+
+        let _ = win.set_size(LogicalSize::new(w, h));
+
+        let monitor_opt = win
+            .current_monitor()
+            .ok()
+            .flatten()
+            .or_else(|| app.primary_monitor().ok().flatten());
+        if let Some(monitor) = monitor_opt {
             let scale = monitor.scale_factor();
             let mpos = monitor.position().to_logical::<f64>(scale);
             let msize = monitor.size().to_logical::<f64>(scale);
-            let x = mpos.x + (msize.width - 930.0) / 2.0;
-            let y = mpos.y + 24.0;
+
+            let (cur_mid_x, cur_mid_y) = match (win.outer_position(), win.outer_size()) {
+                (Ok(pos), Ok(size)) => {
+                    let lp = pos.to_logical::<f64>(scale);
+                    let ls = size.to_logical::<f64>(scale);
+                    (lp.x + ls.width / 2.0, lp.y + ls.height / 2.0)
+                }
+                _ => (mpos.x + msize.width / 2.0, mpos.y + 48.0),
+            };
+
+            let mut x = cur_mid_x - w / 2.0;
+            let mut y = cur_mid_y - h / 2.0;
+            match dock_edge {
+                "left" => x = mpos.x,
+                "right" => x = mpos.x + msize.width - w,
+                "top" => y = mpos.y,
+                _ => {}
+            }
+            x = x.clamp(mpos.x, (mpos.x + msize.width - w).max(mpos.x));
+            y = y.clamp(mpos.y, (mpos.y + msize.height - h).max(mpos.y));
             let _ = win.set_position(LogicalPosition::new(x, y));
         }
     } else {
+        state.toolbar_collapsed.store(false, Ordering::Relaxed);
         let _ = win.set_decorations(true);
         let _ = win.set_always_on_top(true);
         let _ = win.set_size(LogicalSize::new(440.0, 668.0));
         let _ = win.center();
+    }
+
+    let flag = Arc::clone(&state.programmatic_move);
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(180));
+        flag.store(false, Ordering::Relaxed);
+    });
+}
+
+fn snap_toolbar_if_near_edge(app: &AppHandle) {
+    let Some(win) = app.get_webview_window("main") else {
+        return;
+    };
+    let state = app.state::<AppState>();
+    if state.programmatic_move.load(Ordering::Relaxed)
+        || state.toolbar_collapsed.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    let settings = match state.manager.lock() {
+        Ok(g) => g.settings(),
+        Err(_) => return,
+    };
+    if settings.display_mode != "toolbar" {
+        return;
+    }
+    let Ok(Some(monitor)) = win.current_monitor() else {
+        return;
+    };
+    let (Ok(pos), Ok(size)) = (win.outer_position(), win.outer_size()) else {
+        return;
+    };
+    let scale = monitor.scale_factor();
+    let mpos = monitor.position().to_logical::<f64>(scale);
+    let msize = monitor.size().to_logical::<f64>(scale);
+    let lp = pos.to_logical::<f64>(scale);
+    let ls = size.to_logical::<f64>(scale);
+
+    let snap_threshold = 28.0;
+    let new_dock = if lp.x <= mpos.x + snap_threshold {
+        Some(("left", "vertical"))
+    } else if lp.x + ls.width >= mpos.x + msize.width - snap_threshold {
+        Some(("right", "vertical"))
+    } else if lp.y <= mpos.y + 24.0 {
+        Some(("top", "horizontal"))
+    } else {
+        None
+    };
+
+    if let Some((edge, ori)) = new_dock {
+        if let Ok(mut g) = state.manager.lock() {
+            g.set_toolbar_layout(Some(ori), Some(edge), None);
+        }
+        apply_window_mode(app);
+        emit_state(app);
+    } else if settings.toolbar_dock_edge != "none" {
+        let far_left = settings.toolbar_dock_edge == "left" && lp.x > mpos.x + 48.0;
+        let far_right = settings.toolbar_dock_edge == "right"
+            && lp.x + ls.width < mpos.x + msize.width - 48.0;
+        let far_top = settings.toolbar_dock_edge == "top" && lp.y > mpos.y + 48.0;
+        if far_left || far_right || far_top {
+            if let Ok(mut g) = state.manager.lock() {
+                g.set_toolbar_layout(None, Some("none"), None);
+            }
+            emit_state(app);
+        }
     }
 }
 
@@ -280,21 +414,17 @@ fn apply_window_mode(app: &AppHandle, mode: &str) {
 
 #[tauri::command]
 fn get_state(app: AppHandle) -> RecordingSnapshot {
-    let state = app.state::<AppState>();
-    let guard = state.manager.lock().expect("state lock");
-    guard.snapshot()
+    current_snapshot(&app).expect("state snapshot")
 }
 
 #[tauri::command]
 fn update_settings(app: AppHandle, settings: AppSettings) -> RecordingSnapshot {
     let state = app.state::<AppState>();
-    let snapshot = {
-        let mut guard = state.manager.lock().expect("state lock");
+    if let Ok(mut guard) = state.manager.lock() {
         guard.update_settings(settings);
-        guard.snapshot()
-    };
+    }
     emit_state(&app);
-    snapshot
+    get_state(app)
 }
 
 #[tauri::command]
@@ -309,17 +439,166 @@ fn set_volumes(app: AppHandle, mic: f32, system: f32) {
 #[tauri::command]
 fn set_display_mode(app: AppHandle, mode: String) -> RecordingSnapshot {
     let state = app.state::<AppState>();
-    let final_mode = {
-        let mut guard = state.manager.lock().expect("state lock");
-        guard.set_display_mode(&mode)
-    };
-    apply_window_mode(&app, &final_mode);
+    if let Ok(mut guard) = state.manager.lock() {
+        guard.set_display_mode(&mode);
+    }
+    state.toolbar_collapsed.store(false, Ordering::Relaxed);
+    apply_window_mode(&app);
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.show();
         let _ = win.set_focus();
     }
     emit_state(&app);
     get_state(app)
+}
+
+#[tauri::command]
+fn set_toolbar_collapsed(app: AppHandle, collapsed: bool) {
+    let state = app.state::<AppState>();
+    if let Ok(guard) = state.manager.lock() {
+        let s = guard.settings();
+        if s.display_mode != "toolbar" {
+            return;
+        }
+        if collapsed && (s.toolbar_dock_edge == "none" || !s.toolbar_auto_hide) {
+            return;
+        }
+    }
+    let prev = state.toolbar_collapsed.swap(collapsed, Ordering::Relaxed);
+    if prev != collapsed {
+        apply_window_mode(&app);
+        emit_state(&app);
+    }
+}
+
+#[tauri::command]
+fn set_toolbar_layout(
+    app: AppHandle,
+    orientation: Option<String>,
+    dock_edge: Option<String>,
+    auto_hide: Option<bool>,
+) -> RecordingSnapshot {
+    let state = app.state::<AppState>();
+    state.toolbar_collapsed.store(false, Ordering::Relaxed);
+    if let Ok(mut guard) = state.manager.lock() {
+        guard.set_toolbar_layout(
+            orientation.as_deref(),
+            dock_edge.as_deref(),
+            auto_hide,
+        );
+    }
+    apply_window_mode(&app);
+    emit_state(&app);
+    get_state(app)
+}
+
+#[tauri::command]
+fn popup_record_menu(app: AppHandle) -> Result<(), String> {
+    let Some(win) = app.get_webview_window("main") else {
+        return Ok(());
+    };
+    let menu = MenuBuilder::new(&app)
+        .item(
+            &MenuItemBuilder::with_id("full", "全屏录制 (Ctrl/Cmd+Shift+R)")
+                .build(&app)
+                .map_err(|e| e.to_string())?,
+        )
+        .item(
+            &MenuItemBuilder::with_id("region", "区域录制… (Ctrl/Cmd+Shift+A)")
+                .build(&app)
+                .map_err(|e| e.to_string())?,
+        )
+        .item(
+            &MenuItemBuilder::with_id("app", "应用录制… (Ctrl/Cmd+Shift+W)")
+                .build(&app)
+                .map_err(|e| e.to_string())?,
+        )
+        .build()
+        .map_err(|e| e.to_string())?;
+    let _ = win.popup_menu(&menu);
+    Ok(())
+}
+
+#[tauri::command]
+fn popup_toolbar_settings_menu(app: AppHandle) -> Result<(), String> {
+    let Some(win) = app.get_webview_window("main") else {
+        return Ok(());
+    };
+    let snap = current_snapshot(&app).ok_or_else(|| "状态不可用".to_string())?;
+    let s = snap.settings;
+    let busy = snap.is_recording || snap.is_stopping;
+
+    let mic_item = CheckMenuItemBuilder::with_id("tb_mic", "麦克风录音 (Ctrl/Cmd+Shift+M)")
+        .checked(s.mic_wanted)
+        .enabled(!busy && snap.mic_available)
+        .build(&app)
+        .map_err(|e| e.to_string())?;
+    let sys_item = CheckMenuItemBuilder::with_id("tb_sys", "系统声音")
+        .checked(s.system_audio_wanted)
+        .enabled(!busy && snap.system_audio_supported)
+        .build(&app)
+        .map_err(|e| e.to_string())?;
+    let cur_item = CheckMenuItemBuilder::with_id("tb_cursor", "鼠标轨迹")
+        .checked(s.show_cursor)
+        .enabled(!busy)
+        .build(&app)
+        .map_err(|e| e.to_string())?;
+    let ori_item = CheckMenuItemBuilder::with_id("tb_toggle_ori", "竖排显示工具栏")
+        .checked(s.toolbar_orientation == "vertical")
+        .build(&app)
+        .map_err(|e| e.to_string())?;
+    let ah_item = CheckMenuItemBuilder::with_id("tb_toggle_autohide", "靠边自动缩小")
+        .checked(s.toolbar_auto_hide)
+        .build(&app)
+        .map_err(|e| e.to_string())?;
+    let dock_left = CheckMenuItemBuilder::with_id("tb_dock_left", "停靠左侧（竖排）")
+        .checked(s.toolbar_dock_edge == "left")
+        .build(&app)
+        .map_err(|e| e.to_string())?;
+    let dock_right = CheckMenuItemBuilder::with_id("tb_dock_right", "停靠右侧（竖排）")
+        .checked(s.toolbar_dock_edge == "right")
+        .build(&app)
+        .map_err(|e| e.to_string())?;
+    let dock_top = CheckMenuItemBuilder::with_id("tb_dock_top", "停靠顶部（横排）")
+        .checked(s.toolbar_dock_edge == "top")
+        .build(&app)
+        .map_err(|e| e.to_string())?;
+    let dock_none = CheckMenuItemBuilder::with_id("tb_dock_none", "取消停靠")
+        .checked(s.toolbar_dock_edge == "none")
+        .build(&app)
+        .map_err(|e| e.to_string())?;
+
+    let menu = MenuBuilder::new(&app)
+        .item(&mic_item)
+        .item(&sys_item)
+        .item(&cur_item)
+        .item(&PredefinedMenuItem::separator(&app).map_err(|e| e.to_string())?)
+        .item(&ori_item)
+        .item(&ah_item)
+        .item(&dock_left)
+        .item(&dock_right)
+        .item(&dock_top)
+        .item(&dock_none)
+        .item(&PredefinedMenuItem::separator(&app).map_err(|e| e.to_string())?)
+        .item(
+            &MenuItemBuilder::with_id("folder_settings", "保存文件夹设置…")
+                .build(&app)
+                .map_err(|e| e.to_string())?,
+        )
+        .item(
+            &MenuItemBuilder::with_id("minimize", "最小化到托盘")
+                .build(&app)
+                .map_err(|e| e.to_string())?,
+        )
+        .item(
+            &MenuItemBuilder::with_id("quit", "退出录屏工具")
+                .build(&app)
+                .map_err(|e| e.to_string())?,
+        )
+        .build()
+        .map_err(|e| e.to_string())?;
+    let _ = win.popup_menu(&menu);
+    Ok(())
 }
 
 #[tauri::command]
@@ -713,6 +992,154 @@ fn toggle_cursor(app: AppHandle) -> bool {
     val
 }
 
+fn handle_menu_action(app: &AppHandle, id: &str) {
+    match id {
+        "full" => {
+            let is_rec = app
+                .state::<AppState>()
+                .manager
+                .lock()
+                .map(|g| g.is_recording())
+                .unwrap_or(false);
+            if is_rec {
+                trigger_stop_async(app);
+            } else {
+                let _ = start_capture_with_target(
+                    app,
+                    CaptureTarget::Fullscreen { monitor_id: None },
+                );
+            }
+        }
+        "region" => open_overlay(app, "record"),
+        "app" => open_or_focus_picker(app),
+        "audio" => {
+            let is_rec = app
+                .state::<AppState>()
+                .manager
+                .lock()
+                .map(|g| g.is_recording())
+                .unwrap_or(false);
+            if is_rec {
+                trigger_stop_async(app);
+            } else {
+                let _ = start_audio_only(app.clone());
+            }
+        }
+        "prompter" => open_or_toggle_prompter(app, false),
+        "stop" => trigger_stop_async(app),
+        "shot" => {
+            let _ = perform_screenshot(app);
+        }
+        "shot_region" => open_overlay(app, "screenshot"),
+        "tb_mic" => {
+            let _ = toggle_mic(app.clone());
+        }
+        "tb_sys" => {
+            let _ = toggle_system_audio(app.clone());
+        }
+        "tb_cursor" => {
+            let _ = toggle_cursor(app.clone());
+        }
+        "tb_toggle_ori" => {
+            let state = app.state::<AppState>();
+            let next_ori = state
+                .manager
+                .lock()
+                .map(|g| {
+                    if g.settings().toolbar_orientation == "vertical" {
+                        "horizontal"
+                    } else {
+                        "vertical"
+                    }
+                })
+                .unwrap_or("horizontal");
+            state.toolbar_collapsed.store(false, Ordering::Relaxed);
+            if let Ok(mut g) = state.manager.lock() {
+                g.set_toolbar_layout(Some(next_ori), None, None);
+            }
+            apply_window_mode(app);
+            emit_state(app);
+        }
+        "tb_toggle_autohide" => {
+            let state = app.state::<AppState>();
+            let next_ah = state
+                .manager
+                .lock()
+                .map(|g| !g.settings().toolbar_auto_hide)
+                .unwrap_or(true);
+            if !next_ah {
+                state.toolbar_collapsed.store(false, Ordering::Relaxed);
+            }
+            if let Ok(mut g) = state.manager.lock() {
+                g.set_toolbar_layout(None, None, Some(next_ah));
+            }
+            apply_window_mode(app);
+            emit_state(app);
+        }
+        "tb_dock_left" => {
+            let _ = set_toolbar_layout(
+                app.clone(),
+                Some("vertical".to_string()),
+                Some("left".to_string()),
+                None,
+            );
+        }
+        "tb_dock_right" => {
+            let _ = set_toolbar_layout(
+                app.clone(),
+                Some("vertical".to_string()),
+                Some("right".to_string()),
+                None,
+            );
+        }
+        "tb_dock_top" => {
+            let _ = set_toolbar_layout(
+                app.clone(),
+                Some("horizontal".to_string()),
+                Some("top".to_string()),
+                None,
+            );
+        }
+        "tb_dock_none" => {
+            let _ = set_toolbar_layout(app.clone(), None, Some("none".to_string()), None);
+        }
+        "toggle_mode" => {
+            let state = app.state::<AppState>();
+            let next = state
+                .manager
+                .lock()
+                .map(|g| {
+                    if g.settings().display_mode == "toolbar" {
+                        "panel"
+                    } else {
+                        "toolbar"
+                    }
+                })
+                .unwrap_or("panel");
+            let _ = set_display_mode(app.clone(), next.to_string());
+        }
+        "show" => {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.show();
+                let _ = win.set_focus();
+            }
+        }
+        "minimize" => minimize_to_tray(app.clone()),
+        "folder_settings" => open_or_focus_folder_settings(app),
+        "folder_shot" => {
+            let _ = open_output_folder_kind(app.clone(), "screenshot".to_string());
+        }
+        "folder_video" => {
+            let _ = open_output_folder_kind(app.clone(), "video".to_string());
+        }
+        "folder_audio" => {
+            let _ = open_output_folder_kind(app.clone(), "audio".to_string());
+        }
+        "quit" => quit_app(app.clone()),
+        _ => {}
+    }
+}
+
 fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let start_full = MenuItemBuilder::with_id("full", "全屏录制 (Ctrl/Cmd+Shift+R)").build(app)?;
     let start_region = MenuItemBuilder::with_id("region", "区域录制… (Ctrl/Cmd+Shift+A)").build(app)?;
@@ -722,7 +1149,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let shot = MenuItemBuilder::with_id("shot", "截图 (Ctrl/Cmd+Shift+S)").build(app)?;
     let shot_region = MenuItemBuilder::with_id("shot_region", "区域截图… (Ctrl/Cmd+Shift+X)").build(app)?;
     let prompter = MenuItemBuilder::with_id("prompter", "提示稿 (Ctrl/Cmd+Shift+P)").build(app)?;
-    let toggle_mode = MenuItemBuilder::with_id("toggle_mode", "切换完整面板 / 单行工具栏").build(app)?;
+    let toggle_mode = MenuItemBuilder::with_id("toggle_mode", "切换完整面板 / 精简工具栏").build(app)?;
     let show = MenuItemBuilder::with_id("show", "显示主界面").build(app)?;
     let folder_settings = MenuItemBuilder::with_id("folder_settings", "保存文件夹设置…").build(app)?;
     let folder_shot = MenuItemBuilder::with_id("folder_shot", "打开截图文件夹").build(app)?;
@@ -756,81 +1183,7 @@ fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
         .icon(icon)
         .tooltip("ScreenRecorder 录屏工具")
         .menu(&menu)
-        .on_menu_event(|app, event| match event.id.as_ref() {
-            "full" => {
-                let is_rec = app
-                    .state::<AppState>()
-                    .manager
-                    .lock()
-                    .map(|g| g.is_recording())
-                    .unwrap_or(false);
-                if is_rec {
-                    trigger_stop_async(app);
-                } else {
-                    let _ = start_capture_with_target(
-                        app,
-                        CaptureTarget::Fullscreen { monitor_id: None },
-                    );
-                }
-            }
-            "region" => open_overlay(app, "record"),
-            "app" => open_or_focus_picker(app),
-            "audio" => {
-                let is_rec = app
-                    .state::<AppState>()
-                    .manager
-                    .lock()
-                    .map(|g| g.is_recording())
-                    .unwrap_or(false);
-                if is_rec {
-                    trigger_stop_async(app);
-                } else {
-                    let _ = start_audio_only(app.clone());
-                }
-            }
-            "prompter" => open_or_toggle_prompter(app, false),
-            "stop" => trigger_stop_async(app),
-            "shot" => {
-                let _ = perform_screenshot(app);
-            }
-            "shot_region" => open_overlay(app, "screenshot"),
-            "toggle_mode" => {
-                let state = app.state::<AppState>();
-                let next_mode = {
-                    let mut g = state.manager.lock().expect("state lock");
-                    let next = if g.settings().display_mode == "toolbar" {
-                        "panel"
-                    } else {
-                        "toolbar"
-                    };
-                    g.set_display_mode(next)
-                };
-                apply_window_mode(app, &next_mode);
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
-                emit_state(app);
-            }
-            "show" => {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
-            }
-            "folder_settings" => open_or_focus_folder_settings(app),
-            "folder_shot" => {
-                let _ = open_output_folder_kind(app.clone(), "screenshot".to_string());
-            }
-            "folder_video" => {
-                let _ = open_output_folder_kind(app.clone(), "video".to_string());
-            }
-            "folder_audio" => {
-                let _ = open_output_folder_kind(app.clone(), "audio".to_string());
-            }
-            "quit" => quit_app(app.clone()),
-            _ => {}
-        })
+        .on_menu_event(|app, event| handle_menu_action(app, event.id.as_ref()))
         .build(app)?;
     Ok(())
 }
@@ -919,22 +1272,29 @@ fn setup_shortcuts(app: &AppHandle) {
 
 pub fn run() {
     let settings = load_settings();
-    let initial_mode = settings.display_mode.clone();
     let state = AppState {
         manager: Arc::new(Mutex::new(RecorderManager::new(settings))),
         overlay_mode: Arc::new(Mutex::new("record".to_string())),
+        toolbar_collapsed: Arc::new(AtomicBool::new(false)),
+        programmatic_move: Arc::new(AtomicBool::new(false)),
+        move_seq: Arc::new(AtomicU64::new(0)),
     };
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .on_menu_event(|app, event| handle_menu_action(app, event.id.as_ref()))
         .manage(state)
         .invoke_handler(tauri::generate_handler![
             get_state,
             update_settings,
             set_volumes,
             set_display_mode,
+            set_toolbar_collapsed,
+            set_toolbar_layout,
+            popup_record_menu,
+            popup_toolbar_settings_menu,
             minimize_to_tray,
             show_main_window,
             quit_app,
@@ -964,17 +1324,36 @@ pub fn run() {
             toggle_cursor
         ])
         .setup(move |app| {
-            apply_window_mode(app.handle(), &initial_mode);
+            apply_window_mode(app.handle());
             let _ = setup_tray(app.handle());
             setup_shortcuts(app.handle());
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Closing the main window hides it to the system tray instead of killing active capture
             if window.label() == "main" {
-                if let WindowEvent::CloseRequested { api, .. } = event {
-                    api.prevent_close();
-                    let _ = window.hide();
+                match event {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                    WindowEvent::Moved(_) => {
+                        let app = window.app_handle().clone();
+                        let state = app.state::<AppState>();
+                        if state.programmatic_move.load(Ordering::Relaxed)
+                            || state.toolbar_collapsed.load(Ordering::Relaxed)
+                        {
+                            return;
+                        }
+                        let seq = state.move_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                        let move_seq = Arc::clone(&state.move_seq);
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(320));
+                            if move_seq.load(Ordering::Relaxed) == seq {
+                                snap_toolbar_if_near_edge(&app);
+                            }
+                        });
+                    }
+                    _ => {}
                 }
             }
         })

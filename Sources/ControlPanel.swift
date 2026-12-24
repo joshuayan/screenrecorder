@@ -7,6 +7,9 @@ import Cocoa
 private final class ControlWindow: NSWindow {
     var onMinimize: (() -> Void)?
 
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+
     override func miniaturize(_ sender: Any?) {
         orderOut(sender)
         onMinimize?()
@@ -17,7 +20,44 @@ private final class ControlWindow: NSWindow {
     }
 }
 
-/// 悬浮控制面板：支持「完整面板」与「单行工具栏」两种显示模式，可最小化到菜单栏。
+private final class ToolbarTrackingView: NSVisualEffectView {
+    var onMouseEntered: (() -> Void)?
+    var onMouseExited: (() -> Void)?
+    var onMouseDown: (() -> Void)?
+    private var trackingAreaRef: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        onMouseEntered?()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        onMouseExited?()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onMouseDown?()
+        super.mouseDown(with: event)
+    }
+}
+
+/// 悬浮控制面板：支持「完整面板」与「精简悬浮工具栏（横排/竖排、贴边吸附、靠边自动缩小、录屏隐藏）」，可最小化到菜单栏。
 final class ControlPanelController: NSObject, NSWindowDelegate {
 
     enum DisplayMode: String {
@@ -25,30 +65,104 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
         case toolbar
     }
 
+    enum ToolbarOrientation: String {
+        case horizontal
+        case vertical
+    }
+
+    enum ToolbarDockEdge: String {
+        case none
+        case left
+        case right
+        case top
+    }
+
     private static let displayModeKey = "ScreenRecorder.displayMode"
+    private static let toolbarOrientationKey = "ScreenRecorder.toolbarOrientation"
+    private static let toolbarDockEdgeKey = "ScreenRecorder.toolbarDockEdge"
+    private static let toolbarAutoHideKey = "ScreenRecorder.toolbarAutoHide"
+    private static let hideToolbarFromCaptureKey = "ScreenRecorder.hideToolbarFromCapture"
+
     private static let panelContentSize = NSSize(width: 436, height: 658)
-    private static let toolbarHeight: CGFloat = 50
+    private static let toolbarHorizontalHeight: CGFloat = 46
+    private static let toolbarVerticalWidth: CGFloat = 48
+    private static let collapsedThickness: CGFloat = 12
+    private static let collapsedLength: CGFloat = 88
 
     private weak var coordinator: AppCoordinator?
-    private let window: ControlWindow
+    private var window: ControlWindow
     private(set) var displayMode: DisplayMode = .panel
+    private(set) var toolbarOrientation: ToolbarOrientation = .horizontal
+    private(set) var toolbarDockEdge: ToolbarDockEdge = .none
+    private(set) var isToolbarCollapsed = false
     var onVisibilityChange: (() -> Void)?
+
+    var autoHideDockedToolbar: Bool = {
+        if UserDefaults.standard.object(forKey: toolbarAutoHideKey) == nil { return true }
+        return UserDefaults.standard.bool(forKey: toolbarAutoHideKey)
+    }() {
+        didSet {
+            UserDefaults.standard.set(autoHideDockedToolbar, forKey: Self.toolbarAutoHideKey)
+            if !autoHideDockedToolbar && isToolbarCollapsed {
+                setToolbarCollapsed(false, animated: true)
+            }
+            if !autoHideDockedToolbar {
+                collapseTimer?.invalidate()
+                collapseTimer = nil
+            }
+        }
+    }
+
+    var hideToolbarFromCapture: Bool = {
+        if UserDefaults.standard.object(forKey: hideToolbarFromCaptureKey) == nil { return true }
+        return UserDefaults.standard.bool(forKey: hideToolbarFromCaptureKey)
+    }() {
+        didSet {
+            UserDefaults.standard.set(hideToolbarFromCapture, forKey: Self.hideToolbarFromCaptureKey)
+            applyWindowSharingType()
+        }
+    }
 
     var isWindowVisible: Bool { window.isVisible }
     var windowForTesting: NSWindow { window }
     var micSwitchStateForTesting: NSControl.StateValue { micSwitch.state }
-    var toolbarMicSwitchStateForTesting: NSControl.StateValue { toolbarMicSwitch.state }
+    var toolbarMicSwitchStateForTesting: NSControl.StateValue {
+        coordinator?.recorder.micWanted == true ? .on : .off
+    }
     var systemAudioSwitchStateForTesting: NSControl.StateValue { systemAudioSwitch.state }
-    var toolbarSystemAudioSwitchStateForTesting: NSControl.StateValue { toolbarSysSwitch.state }
+    var toolbarSystemAudioSwitchStateForTesting: NSControl.StateValue {
+        coordinator?.recorder.systemAudioWanted == true ? .on : .off
+    }
+    var toolbarOrientationForTesting: ToolbarOrientation { toolbarOrientation }
+    var toolbarDockEdgeForTesting: ToolbarDockEdge { toolbarDockEdge }
+    var isToolbarCollapsedForTesting: Bool { isToolbarCollapsed }
+    var windowSharingTypeForTesting: NSWindow.SharingType { window.sharingType }
     var micDevicePopupTitlesForTesting: [String] { micDevicePopup.itemTitles }
     var selectedMicDeviceIDForTesting: String {
         (micDevicePopup.selectedItem?.representedObject as? String) ?? ""
     }
 
     private var hasPositionedOnce = false
+    private var isMenuOpen = false
+    private var isProgrammaticFrameUpdate = false
+    private var collapseTimer: Timer?
+    private var moveDebounceTimer: Timer?
+    private var lastExpandedFrame: NSRect = .zero
+
     private let panelContentView = NSView(frame: NSRect(origin: .zero, size: panelContentSize))
-    private let toolbarContentView = NSVisualEffectView()
+    private let toolbarContentView = ToolbarTrackingView()
     private let toolbarStack = NSStackView()
+    private var stackLeadingConstraint: NSLayoutConstraint?
+    private var stackTrailingConstraint: NSLayoutConstraint?
+    private var stackTopConstraint: NSLayoutConstraint?
+    private var stackBottomConstraint: NSLayoutConstraint?
+    private var stackCenterXConstraint: NSLayoutConstraint?
+    private var stackCenterYConstraint: NSLayoutConstraint?
+
+    private let collapsedPillView = NSView()
+    private let collapsedBar = NSView()
+    private var collapsedBarWidthConstraint: NSLayoutConstraint?
+    private var collapsedBarHeightConstraint: NSLayoutConstraint?
 
     // MARK: - 完整面板控件
     private let statusLabel = NSTextField(labelWithString: "就绪")
@@ -91,28 +205,20 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
     private let openAudioFolderButton = NSButton(title: "🎙 音频", target: nil, action: nil)
     private let quitButton = NSButton(title: "⏻ 退出", target: nil, action: nil)
 
-    // MARK: - 单行工具栏控件
+    // MARK: - 精简工具栏控件
     private let toolbarTimerLabel = NSTextField(labelWithString: "00:00")
-    private let toolbarScreenPermButton = NSButton(title: "去授权", target: nil, action: nil)
-    private let toolbarFullButton = NSButton(title: "全屏", target: nil, action: nil)
-    private let toolbarRegionButton = NSButton(title: "区域", target: nil, action: nil)
-    private let toolbarAppButton = NSButton(title: "应用", target: nil, action: nil)
+    private let toolbarScreenPermButton = NSButton(title: "授权", target: nil, action: nil)
+    private let toolbarRecordMenuButton = NSButton(title: "录屏", target: nil, action: nil)
     private let toolbarAudioButton = NSButton(title: "录音", target: nil, action: nil)
     private let toolbarStopButton = NSButton(title: "停止", target: nil, action: nil)
-    private let toolbarTargetLabel = NSTextField(labelWithString: "")
     private let toolbarShotButton = NSButton(title: "截图", target: nil, action: nil)
-    private let toolbarMicGroup = NSStackView()
-    private let toolbarMicIcon = NSImageView()
-    private let toolbarMicLabel = NSTextField(labelWithString: "麦")
-    private let toolbarMicSwitch = NSSwitch()
-    private let toolbarSysGroup = NSStackView()
-    private let toolbarSysIcon = NSImageView()
-    private let toolbarSysLabel = NSTextField(labelWithString: "系统声")
-    private let toolbarSysSwitch = NSSwitch()
-    private let toolbarCursorButton = NSButton(title: "录鼠标", target: nil, action: nil)
     private let toolbarPrompterButton = NSButton(title: "提示稿", target: nil, action: nil)
+    private let toolbarSettingsButton = NSButton(title: "设置", target: nil, action: nil)
     private let toolbarExpandButton = NSButton(title: "面板", target: nil, action: nil)
-    private let toolbarQuitButton = NSButton(title: "退出", target: nil, action: nil)
+
+    private var toolbarDivider1: NSBox?
+    private var toolbarDivider2: NSBox?
+    private var toolbarButtonConstraints: [NSLayoutConstraint] = []
 
     init(coordinator: AppCoordinator, restoreSavedMode: Bool = true) {
         self.coordinator = coordinator
@@ -123,15 +229,17 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
             defer: false
         )
         super.init()
-        window.delegate = self
-        window.level = .floating
-        window.hidesOnDeactivate = false
-        window.isReleasedWhenClosed = false
-        window.isMovableByWindowBackground = true
-        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        window.standardWindowButton(.zoomButton)?.isHidden = true
-        window.onMinimize = { [weak self] in
-            self?.onVisibilityChange?()
+        configureControlWindow(window)
+
+        if restoreSavedMode {
+            if let savedOri = UserDefaults.standard.string(forKey: Self.toolbarOrientationKey),
+               let parsedOri = ToolbarOrientation(rawValue: savedOri) {
+                toolbarOrientation = parsedOri
+            }
+            if let savedEdge = UserDefaults.standard.string(forKey: Self.toolbarDockEdgeKey),
+               let parsedEdge = ToolbarDockEdge(rawValue: savedEdge) {
+                toolbarDockEdge = parsedEdge
+            }
         }
 
         buildPanelUI()
@@ -161,10 +269,16 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
     }
 
     func minimize() {
+        collapseTimer?.invalidate()
+        collapseTimer = nil
         window.performMiniaturize(nil)
     }
 
     func hideForTesting() {
+        collapseTimer?.invalidate()
+        collapseTimer = nil
+        moveDebounceTimer?.invalidate()
+        moveDebounceTimer = nil
         window.orderOut(nil)
     }
 
@@ -181,87 +295,370 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
         setDisplayMode(next, persist: true)
     }
 
+    func setToolbarOrientation(_ orientation: ToolbarOrientation, persist: Bool = true) {
+        toolbarOrientation = orientation
+        if persist {
+            UserDefaults.standard.set(orientation.rawValue, forKey: Self.toolbarOrientationKey)
+        }
+        if isToolbarCollapsed {
+            isToolbarCollapsed = false
+        }
+        if displayMode == .toolbar {
+            applyToolbarOrientationStyles()
+            updateToolbarFrame(preserveAnchor: true, animated: false)
+        }
+        onVisibilityChange?()
+    }
+
+    func dockToolbar(to edge: ToolbarDockEdge, persist: Bool = true) {
+        toolbarDockEdge = edge
+        if persist {
+            UserDefaults.standard.set(edge.rawValue, forKey: Self.toolbarDockEdgeKey)
+        }
+        collapseTimer?.invalidate()
+        collapseTimer = nil
+        isToolbarCollapsed = false
+
+        switch edge {
+        case .left, .right:
+            toolbarOrientation = .vertical
+            if persist {
+                UserDefaults.standard.set(toolbarOrientation.rawValue, forKey: Self.toolbarOrientationKey)
+            }
+        case .top:
+            toolbarOrientation = .horizontal
+            if persist {
+                UserDefaults.standard.set(toolbarOrientation.rawValue, forKey: Self.toolbarOrientationKey)
+            }
+        case .none:
+            break
+        }
+
+        if displayMode == .toolbar {
+            applyToolbarOrientationStyles()
+            updateToolbarFrame(preserveAnchor: true, animated: false)
+        }
+        onVisibilityChange?()
+    }
+
+    func setToolbarCollapsed(_ collapsed: Bool, animated: Bool = false) {
+        guard displayMode == .toolbar else { return }
+        if collapsed && toolbarDockEdge == .none { return }
+        guard isToolbarCollapsed != collapsed else { return }
+
+        collapseTimer?.invalidate()
+        collapseTimer = nil
+
+        if collapsed {
+            lastExpandedFrame = window.frame
+            isToolbarCollapsed = true
+            toolbarStack.isHidden = true
+            collapsedPillView.isHidden = false
+            updateCollapsedBarAppearance()
+        } else {
+            isToolbarCollapsed = false
+            collapsedPillView.isHidden = true
+            toolbarStack.isHidden = false
+        }
+
+        let targetFrame = computeToolbarFrame(forCollapsed: collapsed, reference: isToolbarCollapsed ? lastExpandedFrame : window.frame)
+        setWindowFrameProgrammatically(targetFrame, animated: animated)
+    }
+
+    func toggleToolbarHideFromCapture() {
+        hideToolbarFromCapture.toggle()
+        onVisibilityChange?()
+    }
+
+    private func configureControlWindow(_ w: ControlWindow) {
+        w.delegate = self
+        w.level = .floating
+        w.hidesOnDeactivate = false
+        w.isReleasedWhenClosed = false
+        w.isMovableByWindowBackground = true
+        w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        w.standardWindowButton(.zoomButton)?.isHidden = true
+        w.onMinimize = { [weak self] in
+            self?.onVisibilityChange?()
+        }
+    }
+
+    private func applyWindowSharingType() {
+        let desired: NSWindow.SharingType = (displayMode == .toolbar && hideToolbarFromCapture)
+            ? .none
+            : .readOnly
+        if desired == .readOnly && window.sharingType == .none {
+            // macOS 27+ 中 NSWindow.sharingType 从 .none 切回 .readOnly 在同一实例上会被忽略，需重建窗口实例
+            let wasVisible = window.isVisible
+            let oldFrame = window.frame
+            let oldContent = window.contentView
+            let oldStyle = window.styleMask
+            let oldOpaque = window.isOpaque
+            let oldBg = window.backgroundColor
+            let oldShadow = window.hasShadow
+            let oldTitle = window.title
+            let oldTitleVis = window.titleVisibility
+            let oldTitleTrans = window.titlebarAppearsTransparent
+
+            window.delegate = nil
+            window.orderOut(nil)
+            window.contentView = nil
+
+            let fresh = ControlWindow(
+                contentRect: oldFrame,
+                styleMask: oldStyle,
+                backing: .buffered,
+                defer: false
+            )
+            configureControlWindow(fresh)
+            fresh.isOpaque = oldOpaque
+            fresh.backgroundColor = oldBg
+            fresh.hasShadow = oldShadow
+            fresh.title = oldTitle
+            fresh.titleVisibility = oldTitleVis
+            fresh.titlebarAppearsTransparent = oldTitleTrans
+            fresh.contentView = oldContent
+            fresh.setFrame(oldFrame, display: false)
+            window = fresh
+            if wasVisible {
+                window.orderFrontRegardless()
+            }
+            return
+        }
+        window.sharingType = desired
+    }
+
     @objc private func toggleDisplayModeClicked() {
         toggleDisplayMode()
     }
 
     func windowWillClose(_ notification: Notification) {
+        collapseTimer?.invalidate()
+        collapseTimer = nil
         DispatchQueue.main.async { [weak self] in
             self?.onVisibilityChange?()
+        }
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        guard displayMode == .toolbar,
+              !isProgrammaticFrameUpdate,
+              !isToolbarCollapsed,
+              window.isVisible else { return }
+        moveDebounceTimer?.invalidate()
+        moveDebounceTimer = Timer.scheduledTimer(withTimeInterval: 0.22, repeats: false) { [weak self] _ in
+            self?.snapToolbarToNearestEdgeIfNeeded()
         }
     }
 
     // MARK: - 布局切换
 
     private func applyDisplayMode(_ mode: DisplayMode, preservePosition: Bool) {
+        collapseTimer?.invalidate()
+        collapseTimer = nil
+        moveDebounceTimer?.invalidate()
+        moveDebounceTimer = nil
+        isToolbarCollapsed = false
+        collapsedPillView.isHidden = true
+        toolbarStack.isHidden = false
+
         let oldFrame = window.frame
         let oldMidX = oldFrame.midX
         let oldMaxY = oldFrame.maxY
 
         displayMode = mode
-        let targetContentSize: NSSize
-
         switch mode {
         case .panel:
             window.styleMask = [.titled, .closable, .miniaturizable]
+            window.isOpaque = true
+            window.backgroundColor = .windowBackgroundColor
+            window.hasShadow = true
             window.title = "录屏工具 ScreenRecorder"
             window.titleVisibility = .visible
             window.titlebarAppearsTransparent = false
             window.contentView = panelContentView
-            targetContentSize = Self.panelContentSize
+            window.level = .floating
+            window.standardWindowButton(.zoomButton)?.isHidden = true
+            window.isMovableByWindowBackground = true
+            applyWindowSharingType()
+
+            var newFrame = window.frameRect(forContentRect: NSRect(origin: .zero, size: Self.panelContentSize))
+            if preservePosition && hasPositionedOnce {
+                newFrame.origin.x = oldMidX - newFrame.width / 2
+                newFrame.origin.y = oldMaxY - newFrame.height
+                newFrame = clampToScreen(newFrame)
+            }
+            setWindowFrameProgrammatically(newFrame, animated: false)
+
         case .toolbar:
-            window.styleMask = [.titled, .closable, .miniaturizable, .fullSizeContentView]
-            window.title = ""
-            window.titleVisibility = .hidden
-            window.titlebarAppearsTransparent = true
+            window.styleMask = [.borderless]
+            window.isOpaque = false
+            window.backgroundColor = .clear
+            window.hasShadow = true
             window.contentView = toolbarContentView
+            window.level = .floating
+            window.isMovableByWindowBackground = true
+            applyWindowSharingType()
             syncToolbarLayoutState()
-            toolbarContentView.layoutSubtreeIfNeeded()
-            let fitWidth = ceil(toolbarStack.fittingSize.width) + 78
-            targetContentSize = NSSize(width: max(560, fitWidth), height: Self.toolbarHeight)
+            applyToolbarOrientationStyles()
+            updateToolbarFrame(preserveAnchor: preservePosition && hasPositionedOnce, animated: false)
+        }
+    }
+
+    private func toolbarExpandedContentSize() -> NSSize {
+        toolbarContentView.layoutSubtreeIfNeeded()
+        if toolbarOrientation == .vertical {
+            let fitH = ceil(toolbarStack.fittingSize.height) + 18
+            return NSSize(width: Self.toolbarVerticalWidth, height: max(140, fitH))
+        } else {
+            let fitW = ceil(toolbarStack.fittingSize.width) + 22
+            return NSSize(width: max(168, fitW), height: Self.toolbarHorizontalHeight)
+        }
+    }
+
+    private func computeToolbarFrame(forCollapsed collapsed: Bool, reference: NSRect) -> NSRect {
+        let screen = ScreenGeometry.screenContaining(reference)
+        let visible = screen.visibleFrame
+        let size: NSSize
+        if collapsed {
+            switch toolbarDockEdge {
+            case .left, .right:
+                size = NSSize(width: Self.collapsedThickness, height: Self.collapsedLength)
+            case .top:
+                size = NSSize(width: Self.collapsedLength, height: Self.collapsedThickness)
+            case .none:
+                size = toolbarExpandedContentSize()
+            }
+        } else {
+            size = toolbarExpandedContentSize()
         }
 
-        // 变更 styleMask 后必须重新应用这些窗口属性
-        window.level = .floating
-        window.standardWindowButton(.zoomButton)?.isHidden = true
-        window.isMovableByWindowBackground = true
-
-        var newFrame = window.frameRect(forContentRect: NSRect(origin: .zero, size: targetContentSize))
-        if preservePosition && hasPositionedOnce {
-            newFrame.origin.x = oldMidX - newFrame.width / 2
-            newFrame.origin.y = oldMaxY - newFrame.height
-            newFrame = clampToScreen(newFrame)
+        var origin = NSPoint(
+            x: reference.midX - size.width / 2,
+            y: reference.midY - size.height / 2
+        )
+        switch toolbarDockEdge {
+        case .left:
+            origin.x = visible.minX
+        case .right:
+            origin.x = visible.maxX - size.width
+        case .top:
+            origin.y = visible.maxY - size.height
+        case .none:
+            origin.y = reference.maxY - size.height
         }
-        window.setFrame(newFrame, display: true, animate: false)
+        return clampToScreen(NSRect(origin: origin, size: size))
+    }
+
+    private func updateToolbarFrame(preserveAnchor: Bool, animated: Bool) {
+        guard displayMode == .toolbar else { return }
+        if isToolbarCollapsed {
+            let target = computeToolbarFrame(forCollapsed: true, reference: lastExpandedFrame)
+            setWindowFrameProgrammatically(target, animated: animated)
+            return
+        }
+        let target: NSRect
+        if preserveAnchor {
+            target = computeToolbarFrame(forCollapsed: false, reference: window.frame)
+        } else {
+            let screen = ScreenGeometry.screenAtMouse() ?? NSScreen.main
+            let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+            let size = toolbarExpandedContentSize()
+            let origin: NSPoint
+            switch toolbarDockEdge {
+            case .left:
+                origin = NSPoint(x: visible.minX, y: visible.midY - size.height / 2)
+            case .right:
+                origin = NSPoint(x: visible.maxX - size.width, y: visible.midY - size.height / 2)
+            case .top:
+                origin = NSPoint(x: visible.midX - size.width / 2, y: visible.maxY - size.height)
+            case .none:
+                origin = NSPoint(x: visible.midX - size.width / 2, y: visible.maxY - size.height - 24)
+            }
+            target = clampToScreen(NSRect(origin: origin, size: size))
+        }
+        lastExpandedFrame = target
+        setWindowFrameProgrammatically(target, animated: animated)
     }
 
     private func resizeToolbarToFitIfNeeded() {
-        guard displayMode == .toolbar else { return }
-        toolbarContentView.layoutSubtreeIfNeeded()
-        let desiredWidth = max(560, ceil(toolbarStack.fittingSize.width) + 78)
-        let targetContentSize = NSSize(width: desiredWidth, height: Self.toolbarHeight)
-        var newFrame = window.frameRect(forContentRect: NSRect(origin: .zero, size: targetContentSize))
-        guard abs(newFrame.width - window.frame.width) > 4 else { return }
-        newFrame.origin.x = window.frame.midX - newFrame.width / 2
-        newFrame.origin.y = window.frame.maxY - newFrame.height
-        newFrame = clampToScreen(newFrame)
-        window.setFrame(newFrame, display: true, animate: false)
+        guard displayMode == .toolbar, !isToolbarCollapsed else { return }
+        let desired = toolbarExpandedContentSize()
+        guard abs(desired.width - window.frame.width) > 3 || abs(desired.height - window.frame.height) > 3 else {
+            return
+        }
+        updateToolbarFrame(preserveAnchor: true, animated: false)
+    }
+
+    private func setWindowFrameProgrammatically(_ frame: NSRect, animated: Bool) {
+        isProgrammaticFrameUpdate = true
+        window.setFrame(frame, display: true, animate: animated)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+            self?.isProgrammaticFrameUpdate = false
+        }
+    }
+
+    private func snapToolbarToNearestEdgeIfNeeded() {
+        guard displayMode == .toolbar, !isToolbarCollapsed else { return }
+        let frame = window.frame
+        let visible = ScreenGeometry.screenContaining(frame).visibleFrame
+        let snapThreshold: CGFloat = 28
+
+        if frame.minX <= visible.minX + snapThreshold {
+            dockToolbar(to: .left, persist: true)
+        } else if frame.maxX >= visible.maxX - snapThreshold {
+            dockToolbar(to: .right, persist: true)
+        } else if frame.maxY >= visible.maxY - 24 {
+            dockToolbar(to: .top, persist: true)
+        } else if toolbarDockEdge != .none {
+            let farFromLeft = toolbarDockEdge == .left && frame.minX > visible.minX + 48
+            let farFromRight = toolbarDockEdge == .right && frame.maxX < visible.maxX - 48
+            let farFromTop = toolbarDockEdge == .top && frame.maxY < visible.maxY - 48
+            if farFromLeft || farFromRight || farFromTop {
+                toolbarDockEdge = .none
+                UserDefaults.standard.set(ToolbarDockEdge.none.rawValue, forKey: Self.toolbarDockEdgeKey)
+                collapseTimer?.invalidate()
+                collapseTimer = nil
+                onVisibilityChange?()
+            }
+        }
+    }
+
+    private func scheduleAutoCollapseIfNeeded() {
+        collapseTimer?.invalidate()
+        collapseTimer = nil
+        guard displayMode == .toolbar,
+              toolbarDockEdge != .none,
+              autoHideDockedToolbar,
+              !isMenuOpen,
+              !isToolbarCollapsed,
+              window.isVisible else { return }
+        collapseTimer = Timer.scheduledTimer(withTimeInterval: 0.85, repeats: false) { [weak self] _ in
+            guard let self,
+                  self.displayMode == .toolbar,
+                  self.toolbarDockEdge != .none,
+                  self.autoHideDockedToolbar,
+                  !self.isMenuOpen,
+                  !self.isToolbarCollapsed else { return }
+            let expandedBounds = self.window.frame.insetBy(dx: -8, dy: -8)
+            if !expandedBounds.contains(NSEvent.mouseLocation) {
+                self.setToolbarCollapsed(true, animated: true)
+            }
+        }
     }
 
     private func positionInitially() {
+        if displayMode == .toolbar {
+            updateToolbarFrame(preserveAnchor: false, animated: false)
+            return
+        }
         let screen = ScreenGeometry.screenAtMouse() ?? NSScreen.main
         guard let visible = screen?.visibleFrame else {
             window.center()
             return
         }
         let size = window.frame.size
-        let origin: NSPoint
-        switch displayMode {
-        case .panel:
-            origin = NSPoint(x: visible.midX - size.width / 2, y: visible.midY - size.height / 2)
-        case .toolbar:
-            origin = NSPoint(x: visible.midX - size.width / 2, y: visible.maxY - size.height - 24)
-        }
+        let origin = NSPoint(x: visible.midX - size.width / 2, y: visible.midY - size.height / 2)
         window.setFrameOrigin(origin)
     }
 
@@ -531,23 +928,60 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
         button.setContentCompressionResistancePriority(.required, for: .horizontal)
     }
 
-    private func makeSeparator() -> NSBox {
+    private func makeSeparator(vertical: Bool = true) -> NSBox {
         let box = NSBox()
         box.boxType = .separator
         box.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            box.widthAnchor.constraint(equalToConstant: 1),
-            box.heightAnchor.constraint(equalToConstant: 18)
-        ])
+        if vertical {
+            box.widthAnchor.constraint(equalToConstant: 1).isActive = true
+            box.heightAnchor.constraint(equalToConstant: 18).isActive = true
+        } else {
+            box.widthAnchor.constraint(equalToConstant: 24).isActive = true
+            box.heightAnchor.constraint(equalToConstant: 1).isActive = true
+        }
         return box
+    }
+
+    private func configureSeparator(_ box: NSBox, vertical: Bool) {
+        box.removeConstraints(box.constraints)
+        if vertical {
+            box.widthAnchor.constraint(equalToConstant: 1).isActive = true
+            box.heightAnchor.constraint(equalToConstant: 18).isActive = true
+        } else {
+            box.widthAnchor.constraint(equalToConstant: 26).isActive = true
+            box.heightAnchor.constraint(equalToConstant: 1).isActive = true
+        }
     }
 
     private func buildToolbarUI() {
         toolbarContentView.material = .windowBackground
         toolbarContentView.blendingMode = .behindWindow
         toolbarContentView.state = .active
+        toolbarContentView.wantsLayer = true
+        toolbarContentView.layer?.cornerRadius = 12
+        toolbarContentView.layer?.masksToBounds = true
+        toolbarContentView.layer?.borderWidth = 1
+        toolbarContentView.layer?.borderColor = NSColor.separatorColor.cgColor
 
-        toolbarTimerLabel.font = .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
+        toolbarContentView.onMouseEntered = { [weak self] in
+            guard let self else { return }
+            self.collapseTimer?.invalidate()
+            self.collapseTimer = nil
+            if self.isToolbarCollapsed {
+                self.setToolbarCollapsed(false, animated: true)
+            }
+        }
+        toolbarContentView.onMouseExited = { [weak self] in
+            self?.scheduleAutoCollapseIfNeeded()
+        }
+        toolbarContentView.onMouseDown = { [weak self] in
+            guard let self else { return }
+            if self.isToolbarCollapsed {
+                self.setToolbarCollapsed(false, animated: true)
+            }
+        }
+
+        toolbarTimerLabel.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold)
         toolbarTimerLabel.textColor = .secondaryLabelColor
         toolbarTimerLabel.alignment = .center
         toolbarTimerLabel.setContentHuggingPriority(.required, for: .horizontal)
@@ -556,153 +990,351 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
         configureToolbarButton(toolbarScreenPermButton,
                                action: #selector(AppCoordinator.requestScreenPermission),
                                toolTip: "申请屏幕录制权限")
-        styleToolbarButton(toolbarScreenPermButton,
-                           title: "去授权",
-                           symbol: "lock.shield",
-                           tint: .systemOrange,
-                           textColor: .systemOrange)
-
-        configureToolbarButton(toolbarFullButton,
-                               action: #selector(AppCoordinator.toggleRecordFullscreen),
-                               toolTip: "全屏录制 ⇧⌘R")
-        styleToolbarButton(toolbarFullButton, title: "全屏", symbol: "display")
-
-        configureToolbarButton(toolbarRegionButton,
-                               action: #selector(AppCoordinator.toggleRecordRegion),
-                               toolTip: "区域录制 ⇧⌘A")
-        styleToolbarButton(toolbarRegionButton, title: "区域", symbol: "rectangle.dashed")
-
-        configureToolbarButton(toolbarAppButton,
-                               action: #selector(AppCoordinator.toggleRecordApp),
-                               toolTip: "应用/窗口录制 ⇧⌘W")
-        styleToolbarButton(toolbarAppButton, title: "应用", symbol: "macwindow")
-
+        configureToolbarButton(toolbarRecordMenuButton,
+                               action: #selector(showRecordMenu(_:)),
+                               target: self,
+                               toolTip: "选择录屏方式（全屏/区域/应用）")
         configureToolbarButton(toolbarAudioButton,
                                action: #selector(AppCoordinator.toggleRecordAudioOnly),
                                toolTip: "只录音（不录画面） ⇧⌘U")
-        styleToolbarButton(toolbarAudioButton, title: "录音", symbol: "waveform")
-
         configureToolbarButton(toolbarStopButton,
                                action: #selector(AppCoordinator.stopRecording),
                                toolTip: "停止录制 ⇧⌘R")
         toolbarStopButton.bezelColor = .systemRed
-        styleToolbarButton(toolbarStopButton,
-                           title: "停止",
-                           symbol: "stop.fill",
-                           tint: .white,
-                           textColor: .white)
-
-        toolbarTargetLabel.font = .systemFont(ofSize: 12)
-        toolbarTargetLabel.textColor = .secondaryLabelColor
-        toolbarTargetLabel.lineBreakMode = .byTruncatingTail
-        toolbarTargetLabel.translatesAutoresizingMaskIntoConstraints = false
-        toolbarTargetLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 120).isActive = true
-
         configureToolbarButton(toolbarShotButton,
                                action: #selector(AppCoordinator.takeScreenshot),
                                toolTip: "截图 ⇧⌘S")
-        styleToolbarButton(toolbarShotButton, title: "截图", symbol: "camera")
-
-        toolbarMicIcon.image = symbolImage("mic.fill")
-        toolbarMicIcon.contentTintColor = .secondaryLabelColor
-        toolbarMicIcon.setContentHuggingPriority(.required, for: .horizontal)
-
-        toolbarMicLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
-        toolbarMicLabel.textColor = .labelColor
-        toolbarMicLabel.setContentHuggingPriority(.required, for: .horizontal)
-        toolbarMicLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-        toolbarMicSwitch.target = coordinator
-        toolbarMicSwitch.action = #selector(AppCoordinator.toggleMic(_:))
-        toolbarMicSwitch.controlSize = .mini
-        toolbarMicSwitch.setContentHuggingPriority(.required, for: .horizontal)
-        toolbarMicSwitch.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-        toolbarMicGroup.addArrangedSubview(toolbarMicIcon)
-        toolbarMicGroup.addArrangedSubview(toolbarMicLabel)
-        toolbarMicGroup.addArrangedSubview(toolbarMicSwitch)
-        toolbarMicGroup.orientation = .horizontal
-        toolbarMicGroup.spacing = 4
-        toolbarMicGroup.alignment = .centerY
-        toolbarMicGroup.toolTip = "开/关麦克风录音 ⇧⌘M"
-
-        toolbarSysIcon.image = symbolImage("speaker.wave.2.fill")
-        toolbarSysIcon.contentTintColor = .secondaryLabelColor
-        toolbarSysIcon.setContentHuggingPriority(.required, for: .horizontal)
-
-        toolbarSysLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
-        toolbarSysLabel.textColor = .labelColor
-        toolbarSysLabel.setContentHuggingPriority(.required, for: .horizontal)
-        toolbarSysLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-        toolbarSysSwitch.target = coordinator
-        toolbarSysSwitch.action = #selector(AppCoordinator.toggleSystemAudio(_:))
-        toolbarSysSwitch.controlSize = .mini
-        toolbarSysSwitch.setContentHuggingPriority(.required, for: .horizontal)
-        toolbarSysSwitch.setContentCompressionResistancePriority(.required, for: .horizontal)
-
-        toolbarSysGroup.addArrangedSubview(toolbarSysIcon)
-        toolbarSysGroup.addArrangedSubview(toolbarSysLabel)
-        toolbarSysGroup.addArrangedSubview(toolbarSysSwitch)
-        toolbarSysGroup.orientation = .horizontal
-        toolbarSysGroup.spacing = 4
-        toolbarSysGroup.alignment = .centerY
-        toolbarSysGroup.toolTip = "开/关系统声音（与应用声混音）"
-
-        configureToolbarButton(toolbarCursorButton,
-                               action: #selector(AppCoordinator.toggleCursor(_:)),
-                               toolTip: "开/关鼠标轨迹录制")
-        styleToolbarButton(toolbarCursorButton, title: "录鼠标", symbol: "cursorarrow.click.2")
-
         configureToolbarButton(toolbarPrompterButton,
                                action: #selector(AppCoordinator.togglePrompter),
                                toolTip: "打开/关闭提示稿 ⇧⌘P")
-        styleToolbarButton(toolbarPrompterButton, title: "提示稿", symbol: "doc.text")
-
+        configureToolbarButton(toolbarSettingsButton,
+                               action: #selector(showToolbarSettingsMenu(_:)),
+                               target: self,
+                               toolTip: "音频、鼠标、停靠与隐藏设置")
         configureToolbarButton(toolbarExpandButton,
                                action: #selector(toggleDisplayModeClicked),
                                target: self,
                                toolTip: "展开完整面板")
-        styleToolbarButton(toolbarExpandButton, title: "面板", symbol: "rectangle.expand.vertical")
 
-        configureToolbarButton(toolbarQuitButton,
-                               action: #selector(AppCoordinator.quitApp),
-                               toolTip: "退出应用 ⌘Q")
-        styleToolbarButton(toolbarQuitButton, title: "退出", symbol: "power")
+        let div1 = makeSeparator(vertical: true)
+        let div2 = makeSeparator(vertical: true)
+        toolbarDivider1 = div1
+        toolbarDivider2 = div2
 
         let items: [NSView] = [
             toolbarTimerLabel,
             toolbarScreenPermButton,
-            makeSeparator(),
-            toolbarFullButton,
-            toolbarRegionButton,
-            toolbarAppButton,
+            div1,
+            toolbarRecordMenuButton,
             toolbarAudioButton,
             toolbarStopButton,
-            toolbarTargetLabel,
             toolbarShotButton,
-            toolbarMicGroup,
-            toolbarSysGroup,
-            toolbarCursorButton,
             toolbarPrompterButton,
-            makeSeparator(),
-            toolbarExpandButton,
-            toolbarQuitButton
+            toolbarSettingsButton,
+            div2,
+            toolbarExpandButton
         ]
         for view in items {
             toolbarStack.addArrangedSubview(view)
         }
         toolbarStack.orientation = .horizontal
-        toolbarStack.spacing = 8
+        toolbarStack.spacing = 6
         toolbarStack.alignment = .centerY
         toolbarStack.translatesAutoresizingMaskIntoConstraints = false
 
         toolbarContentView.addSubview(toolbarStack)
+
+        // 贴边收起时的细条把手
+        collapsedPillView.wantsLayer = true
+        collapsedPillView.translatesAutoresizingMaskIntoConstraints = false
+        collapsedPillView.isHidden = true
+        collapsedBar.wantsLayer = true
+        collapsedBar.layer?.cornerRadius = 2
+        collapsedBar.layer?.backgroundColor = NSColor.secondaryLabelColor.withAlphaComponent(0.75).cgColor
+        collapsedBar.translatesAutoresizingMaskIntoConstraints = false
+        collapsedPillView.addSubview(collapsedBar)
+        toolbarContentView.addSubview(collapsedPillView)
+
+        let bw = collapsedBar.widthAnchor.constraint(equalToConstant: 4)
+        let bh = collapsedBar.heightAnchor.constraint(equalToConstant: 36)
+        collapsedBarWidthConstraint = bw
+        collapsedBarHeightConstraint = bh
+
         NSLayoutConstraint.activate([
-            toolbarStack.leadingAnchor.constraint(equalTo: toolbarContentView.leadingAnchor, constant: 62),
-            toolbarStack.trailingAnchor.constraint(equalTo: toolbarContentView.trailingAnchor, constant: -14),
-            toolbarStack.centerYAnchor.constraint(equalTo: toolbarContentView.centerYAnchor)
+            collapsedPillView.topAnchor.constraint(equalTo: toolbarContentView.topAnchor),
+            collapsedPillView.bottomAnchor.constraint(equalTo: toolbarContentView.bottomAnchor),
+            collapsedPillView.leadingAnchor.constraint(equalTo: toolbarContentView.leadingAnchor),
+            collapsedPillView.trailingAnchor.constraint(equalTo: toolbarContentView.trailingAnchor),
+            collapsedBar.centerXAnchor.constraint(equalTo: collapsedPillView.centerXAnchor),
+            collapsedBar.centerYAnchor.constraint(equalTo: collapsedPillView.centerYAnchor),
+            bw,
+            bh
         ])
+
+        stackLeadingConstraint = toolbarStack.leadingAnchor.constraint(equalTo: toolbarContentView.leadingAnchor, constant: 10)
+        stackTrailingConstraint = toolbarStack.trailingAnchor.constraint(equalTo: toolbarContentView.trailingAnchor, constant: -10)
+        stackTopConstraint = toolbarStack.topAnchor.constraint(equalTo: toolbarContentView.topAnchor, constant: 8)
+        stackBottomConstraint = toolbarStack.bottomAnchor.constraint(equalTo: toolbarContentView.bottomAnchor, constant: -8)
+        stackCenterXConstraint = toolbarStack.centerXAnchor.constraint(equalTo: toolbarContentView.centerXAnchor)
+        stackCenterYConstraint = toolbarStack.centerYAnchor.constraint(equalTo: toolbarContentView.centerYAnchor)
+
+        applyToolbarOrientationStyles()
+    }
+
+    private func applyToolbarOrientationStyles() {
+        let isVertical = (toolbarOrientation == .vertical)
+
+        // 重新配置 stack 约束
+        NSLayoutConstraint.deactivate([
+            stackLeadingConstraint, stackTrailingConstraint,
+            stackTopConstraint, stackBottomConstraint,
+            stackCenterXConstraint, stackCenterYConstraint
+        ].compactMap { $0 })
+
+        toolbarStack.orientation = isVertical ? .vertical : .horizontal
+        toolbarStack.spacing = isVertical ? 6 : 6
+        toolbarStack.alignment = isVertical ? .centerX : .centerY
+
+        if isVertical {
+            NSLayoutConstraint.activate([
+                stackTopConstraint!,
+                stackBottomConstraint!,
+                stackCenterXConstraint!
+            ])
+        } else {
+            NSLayoutConstraint.activate([
+                stackLeadingConstraint!,
+                stackTrailingConstraint!,
+                stackCenterYConstraint!
+            ])
+        }
+
+        if let d1 = toolbarDivider1 { configureSeparator(d1, vertical: !isVertical) }
+        if let d2 = toolbarDivider2 { configureSeparator(d2, vertical: !isVertical) }
+
+        // 按钮尺寸约束
+        NSLayoutConstraint.deactivate(toolbarButtonConstraints)
+        toolbarButtonConstraints.removeAll()
+        let compactButtons = [
+            toolbarScreenPermButton,
+            toolbarRecordMenuButton,
+            toolbarAudioButton,
+            toolbarStopButton,
+            toolbarShotButton,
+            toolbarPrompterButton,
+            toolbarSettingsButton,
+            toolbarExpandButton
+        ]
+        if isVertical {
+            toolbarTimerLabel.font = .monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
+            for btn in compactButtons {
+                btn.imagePosition = .imageOnly
+                btn.title = ""
+                let w = btn.widthAnchor.constraint(equalToConstant: 34)
+                let h = btn.heightAnchor.constraint(equalToConstant: 28)
+                w.isActive = true
+                h.isActive = true
+                toolbarButtonConstraints.append(contentsOf: [w, h])
+            }
+        } else {
+            toolbarTimerLabel.font = .monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold)
+            for btn in compactButtons {
+                btn.imagePosition = .imageLeading
+                let h = btn.heightAnchor.constraint(equalToConstant: 28)
+                h.isActive = true
+                toolbarButtonConstraints.append(h)
+            }
+        }
+
+        refreshToolbarButtonVisuals()
+        updateCollapsedBarAppearance()
+    }
+
+    private func updateCollapsedBarAppearance() {
+        let recording = coordinator?.recorder.isRecording ?? false
+        let isVerticalEdge = (toolbarDockEdge == .left || toolbarDockEdge == .right)
+        collapsedBarWidthConstraint?.constant = isVerticalEdge ? 4 : 36
+        collapsedBarHeightConstraint?.constant = isVerticalEdge ? 36 : 4
+        collapsedBar.layer?.backgroundColor = (recording
+            ? NSColor.systemRed
+            : NSColor.secondaryLabelColor.withAlphaComponent(0.75)).cgColor
+    }
+
+    private func refreshToolbarButtonVisuals() {
+        let isVertical = (toolbarOrientation == .vertical)
+        let prompterVisible = coordinator?.prompter.isVisible ?? false
+        let recording = coordinator?.recorder.isRecording ?? false
+
+        func setCompact(_ btn: NSButton,
+                        title: String,
+                        symbol: String,
+                        tint: NSColor = .secondaryLabelColor,
+                        textColor: NSColor = .labelColor) {
+            btn.image = symbolImage(symbol)
+            btn.contentTintColor = tint
+            if isVertical {
+                btn.imagePosition = .imageOnly
+                btn.title = ""
+            } else {
+                btn.imagePosition = .imageLeading
+                btn.imageHugsTitle = true
+                btn.attributedTitle = NSAttributedString(
+                    string: title,
+                    attributes: [
+                        .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+                        .foregroundColor: textColor
+                    ]
+                )
+            }
+        }
+
+        setCompact(toolbarScreenPermButton,
+                   title: "授权",
+                   symbol: "lock.shield",
+                   tint: .systemOrange,
+                   textColor: .systemOrange)
+        setCompact(toolbarRecordMenuButton, title: "录屏", symbol: "record.circle")
+        setCompact(toolbarAudioButton, title: "录音", symbol: "waveform")
+        setCompact(toolbarStopButton,
+                   title: "停止",
+                   symbol: "stop.fill",
+                   tint: .white,
+                   textColor: .white)
+        setCompact(toolbarShotButton, title: "截图", symbol: "camera")
+        setCompact(toolbarPrompterButton,
+                   title: "提示稿",
+                   symbol: "doc.text",
+                   tint: prompterVisible ? .controlAccentColor : .secondaryLabelColor,
+                   textColor: prompterVisible ? .labelColor : .secondaryLabelColor)
+        setCompact(toolbarSettingsButton, title: "设置", symbol: "slider.horizontal.3")
+        setCompact(toolbarExpandButton, title: "面板", symbol: "rectangle.expand.vertical")
+
+        toolbarStopButton.toolTip = recording ? "停止录制 ⇧⌘R" : "停止"
+        toolbarShotButton.toolTip = recording ? "截取当前录制画面 ⇧⌘S" : "截图 ⇧⌘S"
+    }
+
+    @objc private func showRecordMenu(_ sender: NSButton) {
+        let menu = NSMenu()
+        func addItem(_ title: String, _ action: Selector) {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
+            item.target = coordinator
+            menu.addItem(item)
+        }
+        addItem("🖥 全屏录制    ⇧⌘R", #selector(AppCoordinator.toggleRecordFullscreen))
+        addItem("▭ 区域录制…    ⇧⌘A", #selector(AppCoordinator.toggleRecordRegion))
+        addItem("🪟 应用录制…    ⇧⌘W", #selector(AppCoordinator.toggleRecordApp))
+
+        popUpToolbarMenu(menu, from: sender)
+    }
+
+    @objc private func showToolbarSettingsMenu(_ sender: NSButton) {
+        guard let coordinator else { return }
+        let recorder = coordinator.recorder
+        let busy = recorder.isRecording || recorder.isStarting || recorder.isStopping
+        let menu = NSMenu()
+
+        let micItem = NSMenuItem(title: "🎙 麦克风录音    ⇧⌘M", action: #selector(AppCoordinator.toggleMic(_:)), keyEquivalent: "")
+        micItem.target = coordinator
+        micItem.state = recorder.micWanted ? .on : .off
+        micItem.isEnabled = !busy && recorder.micExists
+        menu.addItem(micItem)
+
+        let sysItem = NSMenuItem(title: "🔊 系统声音", action: #selector(AppCoordinator.toggleSystemAudio(_:)), keyEquivalent: "")
+        sysItem.target = coordinator
+        sysItem.state = recorder.systemAudioWanted ? .on : .off
+        sysItem.isEnabled = !busy
+        menu.addItem(sysItem)
+
+        let cursorItem = NSMenuItem(title: "🖱 鼠标轨迹", action: #selector(AppCoordinator.toggleCursor(_:)), keyEquivalent: "")
+        cursorItem.target = coordinator
+        cursorItem.state = recorder.showCursor ? .on : .off
+        cursorItem.isEnabled = !busy
+        menu.addItem(cursorItem)
+
+        menu.addItem(.separator())
+
+        let oriItem = NSMenuItem(
+            title: toolbarOrientation == .vertical ? "↔ 切换为横排" : "↕ 切换为竖排",
+            action: #selector(toggleToolbarOrientationClicked),
+            keyEquivalent: ""
+        )
+        oriItem.target = self
+        menu.addItem(oriItem)
+
+        let dockMenu = NSMenu(title: "停靠位置")
+        for (title, edge, tag) in [
+            ("停靠左侧（竖排）", ToolbarDockEdge.left, 1),
+            ("停靠右侧（竖排）", ToolbarDockEdge.right, 2),
+            ("停靠顶部（横排）", ToolbarDockEdge.top, 3),
+            ("取消停靠", ToolbarDockEdge.none, 0)
+        ] {
+            let item = NSMenuItem(title: title, action: #selector(dockMenuClicked(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = tag
+            item.state = (toolbarDockEdge == edge) ? .on : .off
+            dockMenu.addItem(item)
+        }
+        let dockParent = NSMenuItem(title: "📌 停靠边缘", action: nil, keyEquivalent: "")
+        dockParent.submenu = dockMenu
+        menu.addItem(dockParent)
+
+        let autoHideItem = NSMenuItem(title: "靠边自动缩小", action: #selector(toggleAutoHideClicked), keyEquivalent: "")
+        autoHideItem.target = self
+        autoHideItem.state = autoHideDockedToolbar ? .on : .off
+        menu.addItem(autoHideItem)
+
+        let hideCapItem = NSMenuItem(title: "录屏隐藏工具栏", action: #selector(toggleHideFromCaptureClicked), keyEquivalent: "")
+        hideCapItem.target = self
+        hideCapItem.state = hideToolbarFromCapture ? .on : .off
+        menu.addItem(hideCapItem)
+
+        menu.addItem(.separator())
+
+        let folderItem = NSMenuItem(title: "📁 保存文件夹设置…", action: #selector(AppCoordinator.openFolderSettings), keyEquivalent: "")
+        folderItem.target = coordinator
+        menu.addItem(folderItem)
+
+        let minItem = NSMenuItem(title: "➖ 最小化到菜单栏    ⌘M", action: #selector(AppCoordinator.minimizePanel), keyEquivalent: "")
+        minItem.target = coordinator
+        menu.addItem(minItem)
+
+        let quitItem = NSMenuItem(title: "⏻ 退出应用    ⌘Q", action: #selector(AppCoordinator.quitApp), keyEquivalent: "")
+        quitItem.target = coordinator
+        menu.addItem(quitItem)
+
+        popUpToolbarMenu(menu, from: sender)
+    }
+
+    private func popUpToolbarMenu(_ menu: NSMenu, from button: NSButton) {
+        isMenuOpen = true
+        collapseTimer?.invalidate()
+        collapseTimer = nil
+        let point = NSPoint(x: 0, y: button.bounds.height + 4)
+        menu.popUp(positioning: nil, at: point, in: button)
+        isMenuOpen = false
+        scheduleAutoCollapseIfNeeded()
+    }
+
+    @objc private func toggleToolbarOrientationClicked() {
+        let next: ToolbarOrientation = (toolbarOrientation == .vertical) ? .horizontal : .vertical
+        setToolbarOrientation(next, persist: true)
+    }
+
+    @objc private func dockMenuClicked(_ sender: NSMenuItem) {
+        switch sender.tag {
+        case 1: dockToolbar(to: .left, persist: true)
+        case 2: dockToolbar(to: .right, persist: true)
+        case 3: dockToolbar(to: .top, persist: true)
+        default: dockToolbar(to: .none, persist: true)
+        }
+    }
+
+    @objc private func toggleAutoHideClicked() {
+        autoHideDockedToolbar.toggle()
+    }
+
+    @objc private func toggleHideFromCaptureClicked() {
+        toggleToolbarHideFromCapture()
     }
 
     // MARK: - 状态刷新
@@ -715,19 +1347,14 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
             switch recorder.recordingTarget {
             case .window(let w):
                 statusLabel.stringValue = "● 录制窗口：\(w.displayAppName)"
-                toolbarTargetLabel.stringValue = w.displayAppName
             case .application(let a):
                 statusLabel.stringValue = "● 录制应用：\(a.displayAppName)"
-                toolbarTargetLabel.stringValue = a.displayAppName
             case .region:
                 statusLabel.stringValue = "● 区域录制中"
-                toolbarTargetLabel.stringValue = "区域"
             case .audioOnly(let devName):
                 statusLabel.stringValue = devName.isEmpty ? "● 仅录音中（系统声）" : "● 仅录音：\(devName)"
-                toolbarTargetLabel.stringValue = "录音"
             case .display, .none:
                 statusLabel.stringValue = "● 全屏录制中"
-                toolbarTargetLabel.stringValue = "全屏"
             }
             statusLabel.textColor = .systemRed
             recordFullButton.isEnabled = false
@@ -736,7 +1363,6 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
             recordAudioButton.isEnabled = false
             stopButton.isEnabled = true
             shotFullButton.title = "📷 截取当前画面 ⇧⌘S"
-            toolbarShotButton.toolTip = "截取当前录制画面 ⇧⌘S"
         } else if recorder.isStarting {
             statusLabel.stringValue = "⏳ 正在启动录制…"
             statusLabel.textColor = .secondaryLabelColor
@@ -746,8 +1372,6 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
             recordAudioButton.isEnabled = false
             stopButton.isEnabled = false
             shotFullButton.title = "📷 全屏截图"
-            toolbarTargetLabel.stringValue = "启动中…"
-            toolbarShotButton.toolTip = "截图 ⇧⌘S"
         } else if recorder.isStopping {
             statusLabel.stringValue = "⏳ 正在保存…"
             statusLabel.textColor = .secondaryLabelColor
@@ -757,8 +1381,6 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
             recordAudioButton.isEnabled = false
             stopButton.isEnabled = false
             shotFullButton.title = "📷 全屏截图"
-            toolbarTargetLabel.stringValue = "保存中…"
-            toolbarShotButton.toolTip = "截图 ⇧⌘S"
         } else {
             statusLabel.stringValue = "◎ 就绪"
             statusLabel.textColor = nil
@@ -768,20 +1390,14 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
             recordAudioButton.isEnabled = true
             stopButton.isEnabled = false
             shotFullButton.title = "📷 全屏截图"
-            toolbarTargetLabel.stringValue = ""
-            toolbarShotButton.toolTip = "截图 ⇧⌘S"
         }
 
         let busy = recorder.isRecording || recorder.isStarting || recorder.isStopping
         micSwitch.state = recorder.micWanted ? .on : .off
         micSwitch.isEnabled = !busy && recorder.micExists
-        toolbarMicSwitch.state = recorder.micWanted ? .on : .off
-        toolbarMicSwitch.isEnabled = !busy && recorder.micExists
 
         systemAudioSwitch.state = recorder.systemAudioWanted ? .on : .off
         systemAudioSwitch.isEnabled = !busy
-        toolbarSysSwitch.state = recorder.systemAudioWanted ? .on : .off
-        toolbarSysSwitch.isEnabled = !busy
 
         // 混音音量滑块录制中也可实时调整
         micVolSlider.doubleValue = Double(recorder.micVolume)
@@ -796,21 +1412,9 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
         if recorder.systemAudioWanted {
             systemAudioSwitchIcon.image = symbolImage("speaker.wave.2.fill")
             systemAudioSwitchIcon.contentTintColor = .controlAccentColor
-            toolbarSysIcon.image = symbolImage("speaker.wave.2.fill")
-            toolbarSysIcon.contentTintColor = .controlAccentColor
-            toolbarSysLabel.textColor = .labelColor
-            let tip = "系统声音已开启（混音音量 \(Int(round(recorder.systemAudioVolume * 100)))%）"
-            toolbarSysGroup.toolTip = tip
-            toolbarSysSwitch.toolTip = tip
         } else {
             systemAudioSwitchIcon.image = symbolImage("speaker.slash")
             systemAudioSwitchIcon.contentTintColor = .secondaryLabelColor
-            toolbarSysIcon.image = symbolImage("speaker.slash")
-            toolbarSysIcon.contentTintColor = .secondaryLabelColor
-            toolbarSysLabel.textColor = .secondaryLabelColor
-            let tip = "系统声音已关闭"
-            toolbarSysGroup.toolTip = tip
-            toolbarSysSwitch.toolTip = tip
         }
 
         cursorSwitch.state = recorder.showCursor ? .on : .off
@@ -821,11 +1425,6 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
             micHint.stringValue = "⚠️ 未检测到麦克风输入设备，将只录画面"
             micSwitchIcon.image = symbolImage("mic.slash")
             micSwitchIcon.contentTintColor = .secondaryLabelColor
-            toolbarMicIcon.image = symbolImage("mic.slash")
-            toolbarMicIcon.contentTintColor = .secondaryLabelColor
-            toolbarMicLabel.textColor = .secondaryLabelColor
-            toolbarMicGroup.toolTip = "未检测到麦克风"
-            toolbarMicSwitch.toolTip = "未检测到麦克风"
         } else if !recorder.micAuthorized {
             let denied = AVCaptureDevice.authorizationStatus(for: .audio) == .denied
             micHint.stringValue = denied
@@ -833,65 +1432,15 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
                 : "⚠️ 麦克风未授权：打开开关或点击下方按钮申请权限"
             micSwitchIcon.image = symbolImage(recorder.micWanted ? "mic.fill" : "mic.slash")
             micSwitchIcon.contentTintColor = recorder.micWanted ? .systemOrange : .secondaryLabelColor
-            toolbarMicIcon.image = symbolImage(recorder.micWanted ? "mic.fill" : "mic.slash")
-            toolbarMicIcon.contentTintColor = recorder.micWanted ? .systemOrange : .secondaryLabelColor
-            toolbarMicLabel.textColor = .secondaryLabelColor
-            let tip = denied
-                ? "麦克风已被拒绝（打开开关跳转系统设置）"
-                : "麦克风未授权（打开开关申请权限 ⇧⌘M）"
-            toolbarMicGroup.toolTip = tip
-            toolbarMicSwitch.toolTip = tip
         } else if recorder.micWanted {
             let name = recorder.activeMicDeviceName
             micHint.stringValue = "🎙 已开启录音：\(name)"
             micSwitchIcon.image = symbolImage("mic.fill")
             micSwitchIcon.contentTintColor = .controlAccentColor
-            toolbarMicIcon.image = symbolImage("mic.fill")
-            toolbarMicIcon.contentTintColor = .controlAccentColor
-            toolbarMicLabel.textColor = .labelColor
-            let tip = "录音已开启：\(name)（⇧⌘M）"
-            toolbarMicGroup.toolTip = tip
-            toolbarMicSwitch.toolTip = tip
         } else {
             micHint.stringValue = "当前仅录制画面（打开上方开关可同步录音）"
             micSwitchIcon.image = symbolImage("mic.slash")
             micSwitchIcon.contentTintColor = .secondaryLabelColor
-            toolbarMicIcon.image = symbolImage("mic.slash")
-            toolbarMicIcon.contentTintColor = .secondaryLabelColor
-            toolbarMicLabel.textColor = .secondaryLabelColor
-            let tip = "录音已关闭（⇧⌘M）"
-            toolbarMicGroup.toolTip = tip
-            toolbarMicSwitch.toolTip = tip
-        }
-        if recorder.showCursor {
-            styleToolbarButton(toolbarCursorButton,
-                               title: "录鼠标",
-                               symbol: "cursorarrow.click.2",
-                               tint: .controlAccentColor,
-                               textColor: .labelColor)
-            toolbarCursorButton.toolTip = "录制鼠标轨迹：已开启（点击隐藏）"
-        } else {
-            styleToolbarButton(toolbarCursorButton,
-                               title: "隐鼠标",
-                               symbol: "cursorarrow",
-                               tint: .secondaryLabelColor,
-                               textColor: .secondaryLabelColor)
-            toolbarCursorButton.toolTip = "已隐藏鼠标轨迹（点击开启）"
-        }
-        toolbarCursorButton.isEnabled = !busy
-
-        if coordinator.prompter.isVisible {
-            styleToolbarButton(toolbarPrompterButton,
-                               title: "提示稿",
-                               symbol: "doc.text",
-                               tint: .controlAccentColor,
-                               textColor: .labelColor)
-        } else {
-            styleToolbarButton(toolbarPrompterButton,
-                               title: "提示稿",
-                               symbol: "doc.text",
-                               tint: .secondaryLabelColor,
-                               textColor: .secondaryLabelColor)
         }
 
         micPermButton.isHidden = recorder.micAuthorized || !recorder.micExists
@@ -900,8 +1449,6 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
         let screenOK = recorder.screenAuthorized
         screenPermButton.isHidden = screenOK
         screenPermButton.isEnabled = !busy
-        toolbarScreenPermButton.isHidden = screenOK
-        toolbarScreenPermButton.isEnabled = !busy
         if screenOK {
             permission.stringValue = ""
         } else if busy {
@@ -912,6 +1459,8 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
 
         resultLabel.stringValue = coordinator.lastResult
         syncToolbarLayoutState()
+        refreshToolbarButtonVisuals()
+        updateCollapsedBarAppearance()
         refreshTimer()
         resizeToolbarToFitIfNeeded()
     }
@@ -961,36 +1510,37 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
         let recording = recorder.isRecording
         let busy = recorder.isRecording || recorder.isStarting || recorder.isStopping
 
-        toolbarFullButton.isHidden = recording
-        toolbarRegionButton.isHidden = recording
-        toolbarAppButton.isHidden = recording
+        // 录制中自动进入极简胶囊态：只保留计时、停止、截图与提示稿
+        toolbarRecordMenuButton.isHidden = recording
         toolbarAudioButton.isHidden = recording
+        toolbarSettingsButton.isHidden = recording
+        toolbarExpandButton.isHidden = recording
+        toolbarDivider1?.isHidden = false
+        toolbarDivider2?.isHidden = recording
         toolbarStopButton.isHidden = !recording
-        toolbarTargetLabel.isHidden = !busy
+        toolbarScreenPermButton.isHidden = recorder.screenAuthorized || recording
 
-        toolbarFullButton.isEnabled = !busy
-        toolbarRegionButton.isEnabled = !busy
-        toolbarAppButton.isEnabled = !busy
+        toolbarRecordMenuButton.isEnabled = !busy
         toolbarAudioButton.isEnabled = !busy
         toolbarStopButton.isEnabled = recording
-        toolbarScreenPermButton.isHidden = recorder.screenAuthorized
         toolbarScreenPermButton.isEnabled = !busy
     }
 
     func refreshTimer() {
         guard let recorder = coordinator?.recorder else { return }
+        let isVertical = (toolbarOrientation == .vertical)
         if let started = recorder.startedAt {
             let text = elapsedText(since: started)
             timerLabel.stringValue = text
-            toolbarTimerLabel.stringValue = "● \(text)"
+            toolbarTimerLabel.stringValue = isVertical ? text : "● \(text)"
             toolbarTimerLabel.textColor = .systemRed
         } else if recorder.isStarting {
             timerLabel.stringValue = "00:00"
-            toolbarTimerLabel.stringValue = "启动中…"
+            toolbarTimerLabel.stringValue = isVertical ? "启动" : "启动中…"
             toolbarTimerLabel.textColor = .secondaryLabelColor
         } else if recorder.isStopping {
             timerLabel.stringValue = "00:00"
-            toolbarTimerLabel.stringValue = "保存中…"
+            toolbarTimerLabel.stringValue = isVertical ? "保存" : "保存中…"
             toolbarTimerLabel.textColor = .secondaryLabelColor
         } else {
             timerLabel.stringValue = "00:00"

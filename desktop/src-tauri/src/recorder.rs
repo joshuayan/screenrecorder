@@ -124,6 +124,7 @@ pub struct RecordingSnapshot {
     pub resolved_screenshot_dir: String,
     pub resolved_video_dir: String,
     pub resolved_audio_dir: String,
+    pub toolbar_collapsed: bool,
     pub settings: AppSettings,
 }
 
@@ -288,6 +289,31 @@ impl RecorderManager {
         resolve_output_dir(&self.settings, kind)
     }
 
+    pub fn set_toolbar_layout(
+        &mut self,
+        orientation: Option<&str>,
+        dock_edge: Option<&str>,
+        auto_hide: Option<bool>,
+    ) {
+        if let Some(ori) = orientation {
+            self.settings.toolbar_orientation = if ori == "vertical" {
+                "vertical".to_string()
+            } else {
+                "horizontal".to_string()
+            };
+        }
+        if let Some(edge) = dock_edge {
+            self.settings.toolbar_dock_edge = match edge {
+                "left" | "right" | "top" => edge.to_string(),
+                _ => "none".to_string(),
+            };
+        }
+        if let Some(ah) = auto_hide {
+            self.settings.toolbar_auto_hide = ah;
+        }
+        crate::config::save_settings(&self.settings);
+    }
+
     pub fn snapshot(&self) -> RecordingSnapshot {
         let audio = probe_audio(&self.settings.mic_device);
         let ffmpeg_available = self.ffmpeg_path.is_some();
@@ -331,6 +357,7 @@ impl RecorderManager {
             resolved_audio_dir: resolve_output_dir(&self.settings, OutputKind::Audio)
                 .to_string_lossy()
                 .to_string(),
+            toolbar_collapsed: false,
             settings: self.settings.clone(),
         }
     }

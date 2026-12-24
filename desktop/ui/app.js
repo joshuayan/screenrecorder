@@ -5,6 +5,7 @@ const el = (id) => document.getElementById(id);
 
 let currentState = null;
 let timerHandle = null;
+let collapseTimer = null;
 
 function formatElapsed(startedAtMs) {
   if (!startedAtMs) return "00:00";
@@ -18,14 +19,15 @@ function formatElapsed(startedAtMs) {
 
 function updateTimers() {
   if (!currentState) return;
+  const isVertical = currentState.settings?.toolbar_orientation === "vertical";
   if (currentState.is_recording && currentState.started_at_ms) {
     const text = formatElapsed(currentState.started_at_ms);
     el("panel-timer").textContent = text;
-    el("tb-timer").textContent = `● ${text}`;
+    el("tb-timer").textContent = isVertical ? text : `● ${text}`;
     el("tb-timer").classList.add("recording");
   } else if (currentState.is_stopping) {
     el("panel-timer").textContent = "00:00";
-    el("tb-timer").textContent = "保存中";
+    el("tb-timer").textContent = isVertical ? "保存" : "保存中";
     el("tb-timer").classList.remove("recording");
   } else {
     el("panel-timer").textContent = "00:00";
@@ -38,9 +40,23 @@ function render(state) {
   currentState = state;
   const s = state.settings;
   const busy = state.is_recording || state.is_stopping;
+  const isToolbar = s.display_mode === "toolbar";
+  const isVertical = s.toolbar_orientation === "vertical";
+  const isCollapsed = isToolbar && state.toolbar_collapsed;
 
-  document.body.classList.toggle("mode-toolbar", s.display_mode === "toolbar");
-  document.body.classList.toggle("mode-panel", s.display_mode !== "toolbar");
+  document.body.classList.toggle("mode-toolbar", isToolbar);
+  document.body.classList.toggle("mode-panel", !isToolbar);
+  document.body.classList.toggle("tb-vertical", isVertical);
+  document.body.classList.toggle("tb-collapsed", isCollapsed);
+
+  const tbView = el("toolbar-view");
+  const edgePill = el("edge-pill");
+  tbView.classList.toggle("hidden", isCollapsed);
+  tbView.classList.toggle("tb-vertical", isVertical);
+  tbView.classList.toggle("tb-recording", state.is_recording);
+  edgePill.classList.toggle("hidden", !isCollapsed);
+  edgePill.classList.toggle("edge-top", s.toolbar_dock_edge === "top");
+  edgePill.classList.toggle("recording", state.is_recording);
 
   const banner = el("ffmpeg-banner");
   if (!state.ffmpeg_available && state.ffmpeg_hint) {
@@ -62,7 +78,7 @@ function render(state) {
     statusEl.classList.remove("recording");
   }
 
-  // Buttons
+  // Panel buttons
   el("btn-full").disabled = busy;
   el("btn-region").disabled = busy;
   el("btn-app").disabled = busy;
@@ -71,33 +87,24 @@ function render(state) {
   el("btn-shot-region").disabled = busy;
   el("btn-shot-label").textContent = state.is_recording ? "截取当前" : "全屏截图";
 
-  // Toolbar buttons
-  el("tb-full").classList.toggle("hidden", state.is_recording);
-  el("tb-region").classList.toggle("hidden", state.is_recording);
-  el("tb-app").classList.toggle("hidden", state.is_recording);
+  // Compact toolbar buttons (recording = minimal capsule)
+  el("tb-rec-menu").classList.toggle("hidden", state.is_recording);
   el("tb-audio").classList.toggle("hidden", state.is_recording);
+  el("tb-settings").classList.toggle("hidden", state.is_recording);
+  el("tb-expand").classList.toggle("hidden", state.is_recording);
+  el("tb-sep-2").classList.toggle("hidden", state.is_recording);
   el("tb-stop").classList.toggle("hidden", !state.is_recording);
-  el("tb-target").classList.toggle("hidden", !state.is_recording);
-  el("tb-target").textContent = state.target_short || "";
 
-  // Audio switches
+  // Audio switches (panel)
   const micActive = s.mic_wanted && state.mic_available;
   const sysActive = s.system_audio_wanted && state.system_audio_supported;
   el("sw-mic").checked = s.mic_wanted;
   el("sw-mic").disabled = busy || !state.mic_available;
   el("sw-mic").closest(".switch-item").classList.toggle("active", micActive);
 
-  el("tb-sw-mic").checked = s.mic_wanted;
-  el("tb-sw-mic").disabled = busy || !state.mic_available;
-  el("tb-sw-mic").closest(".tb-switch").classList.toggle("active", micActive);
-
   el("sw-sys").checked = s.system_audio_wanted;
   el("sw-sys").disabled = busy || !state.system_audio_supported;
   el("sw-sys").closest(".switch-item").classList.toggle("active", sysActive);
-
-  el("tb-sw-sys").checked = s.system_audio_wanted;
-  el("tb-sw-sys").disabled = busy || !state.system_audio_supported;
-  el("tb-sw-sys").closest(".tb-switch").classList.toggle("active", sysActive);
 
   // Volume sliders (live mid-recording)
   const micPct = Math.round(s.mic_volume * 100);
@@ -109,13 +116,10 @@ function render(state) {
   el("vol-sys").disabled = !s.system_audio_wanted || !state.system_audio_supported;
   el("vol-sys-label").textContent = `${sysPct}%`;
 
-  // Cursor switch
+  // Cursor switch (panel)
   el("sw-cursor").checked = s.show_cursor;
   el("sw-cursor").disabled = busy;
   el("sw-cursor").closest(".switch-item").classList.toggle("active", s.show_cursor);
-  el("tb-cursor").disabled = busy;
-  el("tb-cursor").classList.toggle("active", s.show_cursor);
-  el("tb-cursor-label").textContent = s.show_cursor ? "录鼠标" : "隐鼠标";
 
   // Audio input device dropdown
   const select = el("sel-mic-device");
@@ -163,6 +167,23 @@ async function callSafe(cmd, args = {}) {
   }
 }
 
+function scheduleCollapseIfNeeded() {
+  clearTimeout(collapseTimer);
+  if (!currentState) return;
+  const s = currentState.settings;
+  if (
+    s.display_mode !== "toolbar" ||
+    s.toolbar_dock_edge === "none" ||
+    !s.toolbar_auto_hide ||
+    currentState.toolbar_collapsed
+  ) {
+    return;
+  }
+  collapseTimer = setTimeout(() => {
+    callSafe("set_toolbar_collapsed", { collapsed: true });
+  }, 850);
+}
+
 function bindControls() {
   el("btn-full").addEventListener("click", () => callSafe("start_fullscreen"));
   el("btn-region").addEventListener("click", () => callSafe("open_region_overlay", { mode: "record" }));
@@ -180,22 +201,37 @@ function bindControls() {
   el("btn-minimize").addEventListener("click", () => callSafe("minimize_to_tray"));
   el("btn-quit").addEventListener("click", () => callSafe("quit_app"));
 
-  el("tb-full").addEventListener("click", () => callSafe("start_fullscreen"));
-  el("tb-region").addEventListener("click", () => callSafe("open_region_overlay", { mode: "record" }));
-  el("tb-app").addEventListener("click", () => callSafe("open_app_picker"));
+  // Compact toolbar actions
+  el("tb-rec-menu").addEventListener("click", () => {
+    clearTimeout(collapseTimer);
+    callSafe("popup_record_menu");
+  });
   el("tb-audio").addEventListener("click", () => callSafe("start_audio_only"));
   el("tb-stop").addEventListener("click", () => callSafe("stop_recording"));
   el("tb-shot").addEventListener("click", () => callSafe("take_screenshot"));
-  el("tb-cursor").addEventListener("click", () => callSafe("toggle_cursor"));
   el("tb-prompter").addEventListener("click", () => callSafe("toggle_prompter"));
+  el("tb-settings").addEventListener("click", () => {
+    clearTimeout(collapseTimer);
+    callSafe("popup_toolbar_settings_menu");
+  });
   el("tb-expand").addEventListener("click", () => callSafe("set_display_mode", { mode: "panel" }));
-  el("tb-minimize").addEventListener("click", () => callSafe("minimize_to_tray"));
-  el("tb-quit").addEventListener("click", () => callSafe("quit_app"));
 
+  // Edge auto-hide hover handlers
+  el("toolbar-view").addEventListener("mouseenter", () => {
+    clearTimeout(collapseTimer);
+  });
+  el("toolbar-view").addEventListener("mouseleave", scheduleCollapseIfNeeded);
+
+  const expandFromEdge = () => {
+    clearTimeout(collapseTimer);
+    callSafe("set_toolbar_collapsed", { collapsed: false });
+  };
+  el("edge-pill").addEventListener("mouseenter", expandFromEdge);
+  el("edge-pill").addEventListener("click", expandFromEdge);
+
+  // Panel switches
   el("sw-mic").addEventListener("change", () => callSafe("toggle_mic"));
-  el("tb-sw-mic").addEventListener("change", () => callSafe("toggle_mic"));
   el("sw-sys").addEventListener("change", () => callSafe("toggle_system_audio"));
-  el("tb-sw-sys").addEventListener("change", () => callSafe("toggle_system_audio"));
   el("sw-cursor").addEventListener("change", () => callSafe("toggle_cursor"));
   el("sel-mic-device").addEventListener("change", (e) => {
     callSafe("set_mic_device", { device: e.target.value });

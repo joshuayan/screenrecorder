@@ -205,21 +205,49 @@ enum SelfTest {
               testPanel.micDevicePopupTitlesForTesting.first ?? "空")
 
         testPanel.show()
+        let savedHideCap = testPanel.hideToolbarFromCapture
+        testPanel.hideToolbarFromCapture = true
         let minBtnOK = testPanel.isWindowVisible
             && testPanel.windowForTesting.standardWindowButton(.miniaturizeButton)?.isEnabled == true
         testPanel.setDisplayMode(.toolbar, persist: false)
+        testPanel.setToolbarOrientation(.horizontal, persist: false)
         let toolbarModeOK = testPanel.displayMode == .toolbar
             && testPanel.windowForTesting.frame.height <= 56
+            && testPanel.windowSharingTypeForTesting == .none
+
+        testPanel.dockToolbar(to: .left, persist: false)
+        let verticalDockOK = testPanel.toolbarOrientationForTesting == .vertical
+            && testPanel.toolbarDockEdgeForTesting == .left
+            && testPanel.windowForTesting.frame.width <= 56
+        testPanel.setToolbarCollapsed(true, animated: false)
+        let leftCollapsedOK = testPanel.isToolbarCollapsedForTesting
+            && testPanel.windowForTesting.frame.width <= 16
+        testPanel.setToolbarCollapsed(false, animated: false)
+        let leftExpandedOK = !testPanel.isToolbarCollapsedForTesting
+            && testPanel.windowForTesting.frame.width >= 40
+
+        testPanel.dockToolbar(to: .top, persist: false)
+        testPanel.setToolbarCollapsed(true, animated: false)
+        let topCollapsedOK = testPanel.isToolbarCollapsedForTesting
+            && testPanel.windowForTesting.frame.height <= 16
+        testPanel.setToolbarCollapsed(false, animated: false)
+        testPanel.dockToolbar(to: .none, persist: false)
+
         testPanel.setDisplayMode(.panel, persist: false)
         let panelModeOK = testPanel.displayMode == .panel
             && testPanel.windowForTesting.frame.height >= 400
+            && testPanel.windowSharingTypeForTesting == .readOnly
+        testPanel.hideToolbarFromCapture = savedHideCap
         testPanel.minimize()
         let minimizedOK = !testPanel.isWindowVisible
         testPanel.hideForTesting()
         check("控制面板最小化按钮可用且可收起", minBtnOK && minimizedOK,
               "btn=\(minBtnOK), minimized=\(minimizedOK)")
-        check("控制面板完整模式/单行工具栏切换", toolbarModeOK && panelModeOK,
+        check("控制面板完整模式/精简工具栏及录屏隐藏切换", toolbarModeOK && panelModeOK,
               "toolbar=\(toolbarModeOK), panel=\(panelModeOK)")
+        check("工具栏竖排停靠与靠边自动缩小/展开",
+              verticalDockOK && leftCollapsedOK && leftExpandedOK && topCollapsedOK,
+              "vDock=\(verticalDockOK), lCol=\(leftCollapsedOK), lExp=\(leftExpandedOK), tCol=\(topCollapsedOK)")
 
         let appHotKeyOK = HotKeyCenter.shared.register(keyCode: kVK_ANSI_W,
                                                        modifiers: UInt32(cmdKey | shiftKey)) {}
