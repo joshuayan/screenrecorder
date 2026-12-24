@@ -224,7 +224,7 @@ enum SelfTest {
         for _ in 0..<3 {
             testPanel.setToolbarCollapsed(true, animated: false)
             let cf = testPanel.windowForTesting.frame
-            if !testPanel.isToolbarCollapsedForTesting || cf.width > 16 || abs(cf.midY - leftInitialMidY) > 2 {
+            if !testPanel.isToolbarCollapsedForTesting || cf.width > 28 || abs(cf.midY - leftInitialMidY) > 2 {
                 leftNoDriftOK = false
             }
             testPanel.setToolbarCollapsed(false, animated: false)
@@ -251,7 +251,7 @@ enum SelfTest {
         for _ in 0..<3 {
             testPanel.setToolbarCollapsed(true, animated: false)
             let cf = testPanel.windowForTesting.frame
-            if !testPanel.isToolbarCollapsedForTesting || cf.width > 92 || cf.height > 16 || abs(cf.midX - topStartFrame.midX) > 2 {
+            if !testPanel.isToolbarCollapsedForTesting || cf.width > 104 || cf.height > 28 || abs(cf.midX - topStartFrame.midX) > 2 {
                 topNoDriftOK = false
             }
             testPanel.setToolbarCollapsed(false, animated: false)

@@ -87,8 +87,8 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
     private static let panelContentSize = NSSize(width: 436, height: 658)
     private static let toolbarHorizontalHeight: CGFloat = 46
     private static let toolbarVerticalWidth: CGFloat = 48
-    private static let collapsedThickness: CGFloat = 12
-    private static let collapsedLength: CGFloat = 88
+    private static let collapsedThickness: CGFloat = 24
+    private static let collapsedLength: CGFloat = 96
 
     private weak var coordinator: AppCoordinator?
     private var window: ControlWindow
@@ -162,9 +162,10 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
     private var stackCenterYConstraint: NSLayoutConstraint?
 
     private let collapsedPillView = NSView()
-    private let collapsedBar = NSView()
-    private var collapsedBarWidthConstraint: NSLayoutConstraint?
-    private var collapsedBarHeightConstraint: NSLayoutConstraint?
+    private let collapsedStack = NSStackView()
+    private let collapsedIconView = NSImageView()
+    private let collapsedTitleLabel = NSTextField(labelWithString: "录屏")
+    private let collapsedChevronView = NSImageView()
 
     // MARK: - 完整面板控件
     private let statusLabel = NSTextField(labelWithString: "就绪")
@@ -1094,31 +1095,45 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
 
         toolbarContentView.addSubview(toolbarStack)
 
-        // 贴边收起时的细条把手
+        // 贴边收起时的标识把手（图标 + 录屏文字/计时 + 展开箭头）
         collapsedPillView.wantsLayer = true
         collapsedPillView.translatesAutoresizingMaskIntoConstraints = false
         collapsedPillView.isHidden = true
-        collapsedBar.wantsLayer = true
-        collapsedBar.layer?.cornerRadius = 2
-        collapsedBar.layer?.backgroundColor = NSColor.secondaryLabelColor.withAlphaComponent(0.75).cgColor
-        collapsedBar.translatesAutoresizingMaskIntoConstraints = false
-        collapsedPillView.addSubview(collapsedBar)
-        toolbarContentView.addSubview(collapsedPillView)
+        collapsedPillView.toolTip = "ScreenRecorder 录屏工具（悬停或点击展开）"
 
-        let bw = collapsedBar.widthAnchor.constraint(equalToConstant: 4)
-        let bh = collapsedBar.heightAnchor.constraint(equalToConstant: 36)
-        collapsedBarWidthConstraint = bw
-        collapsedBarHeightConstraint = bh
+        collapsedIconView.imageScaling = .scaleProportionallyDown
+        collapsedIconView.setContentHuggingPriority(.required, for: .horizontal)
+        collapsedIconView.setContentHuggingPriority(.required, for: .vertical)
+
+        collapsedTitleLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+        collapsedTitleLabel.alignment = .center
+        collapsedTitleLabel.maximumNumberOfLines = 2
+        collapsedTitleLabel.setContentHuggingPriority(.required, for: .horizontal)
+        collapsedTitleLabel.setContentHuggingPriority(.required, for: .vertical)
+
+        collapsedChevronView.imageScaling = .scaleProportionallyDown
+        collapsedChevronView.contentTintColor = .secondaryLabelColor
+        collapsedChevronView.setContentHuggingPriority(.required, for: .horizontal)
+        collapsedChevronView.setContentHuggingPriority(.required, for: .vertical)
+
+        collapsedStack.orientation = .vertical
+        collapsedStack.spacing = 3
+        collapsedStack.alignment = .centerX
+        collapsedStack.translatesAutoresizingMaskIntoConstraints = false
+        collapsedStack.addArrangedSubview(collapsedIconView)
+        collapsedStack.addArrangedSubview(collapsedTitleLabel)
+        collapsedStack.addArrangedSubview(collapsedChevronView)
+
+        collapsedPillView.addSubview(collapsedStack)
+        toolbarContentView.addSubview(collapsedPillView)
 
         NSLayoutConstraint.activate([
             collapsedPillView.topAnchor.constraint(equalTo: toolbarContentView.topAnchor),
             collapsedPillView.bottomAnchor.constraint(equalTo: toolbarContentView.bottomAnchor),
             collapsedPillView.leadingAnchor.constraint(equalTo: toolbarContentView.leadingAnchor),
             collapsedPillView.trailingAnchor.constraint(equalTo: toolbarContentView.trailingAnchor),
-            collapsedBar.centerXAnchor.constraint(equalTo: collapsedPillView.centerXAnchor),
-            collapsedBar.centerYAnchor.constraint(equalTo: collapsedPillView.centerYAnchor),
-            bw,
-            bh
+            collapsedStack.centerXAnchor.constraint(equalTo: collapsedPillView.centerXAnchor),
+            collapsedStack.centerYAnchor.constraint(equalTo: collapsedPillView.centerYAnchor)
         ])
 
         stackLeadingConstraint = toolbarStack.leadingAnchor.constraint(equalTo: toolbarContentView.leadingAnchor, constant: 10)
@@ -1202,12 +1217,41 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
 
     private func updateCollapsedBarAppearance() {
         let recording = coordinator?.recorder.isRecording ?? false
-        let isVerticalEdge = (toolbarDockEdge == .left || toolbarDockEdge == .right)
-        collapsedBarWidthConstraint?.constant = isVerticalEdge ? 4 : 36
-        collapsedBarHeightConstraint?.constant = isVerticalEdge ? 36 : 4
-        collapsedBar.layer?.backgroundColor = (recording
-            ? NSColor.systemRed
-            : NSColor.secondaryLabelColor.withAlphaComponent(0.75)).cgColor
+        let isTopEdge = (toolbarDockEdge == .top)
+
+        collapsedStack.orientation = isTopEdge ? .horizontal : .vertical
+        collapsedStack.alignment = isTopEdge ? .centerY : .centerX
+        collapsedStack.spacing = isTopEdge ? 4 : 3
+
+        let iconConfig = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+        let iconName = recording ? "record.circle.fill" : "video.fill"
+        collapsedIconView.image = NSImage(systemSymbolName: iconName, accessibilityDescription: "ScreenRecorder")?
+            .withSymbolConfiguration(iconConfig)
+        collapsedIconView.contentTintColor = recording ? .systemRed : .controlAccentColor
+
+        let chevronConfig = NSImage.SymbolConfiguration(pointSize: 8.5, weight: .semibold)
+        let chevronName: String
+        switch toolbarDockEdge {
+        case .left: chevronName = "chevron.right"
+        case .right: chevronName = "chevron.left"
+        case .top: chevronName = "chevron.down"
+        case .none: chevronName = "chevron.right"
+        }
+        collapsedChevronView.image = NSImage(systemSymbolName: chevronName, accessibilityDescription: "展开")?
+            .withSymbolConfiguration(chevronConfig)
+        collapsedChevronView.contentTintColor = .secondaryLabelColor
+
+        if recording {
+            if let started = coordinator?.recorder.startedAt, isTopEdge {
+                collapsedTitleLabel.stringValue = elapsedText(since: started)
+            } else {
+                collapsedTitleLabel.stringValue = isTopEdge ? "录制中" : "录\n中"
+            }
+            collapsedTitleLabel.textColor = .systemRed
+        } else {
+            collapsedTitleLabel.stringValue = isTopEdge ? "录屏" : "录\n屏"
+            collapsedTitleLabel.textColor = .labelColor
+        }
     }
 
     private func refreshToolbarButtonVisuals() {
@@ -1584,6 +1628,10 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
             timerLabel.stringValue = text
             toolbarTimerLabel.stringValue = isVertical ? text : "● \(text)"
             toolbarTimerLabel.textColor = .systemRed
+            if isToolbarCollapsed && toolbarDockEdge == .top {
+                collapsedTitleLabel.stringValue = text
+                collapsedTitleLabel.textColor = .systemRed
+            }
         } else if recorder.isStarting {
             timerLabel.stringValue = "00:00"
             toolbarTimerLabel.stringValue = isVertical ? "启动" : "启动中…"

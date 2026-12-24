@@ -287,9 +287,9 @@ fn apply_window_mode(app: &AppHandle) {
         let should_collapse = collapsed && dock_edge != "none" && settings.toolbar_auto_hide;
         let (w, h) = if should_collapse {
             if dock_edge == "top" {
-                (88.0, 12.0)
+                (98.0, 24.0)
             } else {
-                (12.0, 88.0)
+                (24.0, 96.0)
             }
         } else if is_vertical {
             if is_recording {

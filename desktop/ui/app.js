@@ -19,20 +19,26 @@ function formatElapsed(startedAtMs) {
 
 function updateTimers() {
   if (!currentState) return;
-  const isVertical = currentState.settings?.toolbar_orientation === "vertical";
+  const s = currentState.settings || {};
+  const isVertical = s.toolbar_orientation === "vertical";
+  const isTopEdge = s.toolbar_dock_edge === "top";
+  const pillLabel = el("edge-pill-label");
   if (currentState.is_recording && currentState.started_at_ms) {
     const text = formatElapsed(currentState.started_at_ms);
     el("panel-timer").textContent = text;
     el("tb-timer").textContent = isVertical ? text : `● ${text}`;
     el("tb-timer").classList.add("recording");
+    if (pillLabel) pillLabel.textContent = isTopEdge ? text : "录中";
   } else if (currentState.is_stopping) {
     el("panel-timer").textContent = "00:00";
     el("tb-timer").textContent = isVertical ? "保存" : "保存中";
     el("tb-timer").classList.remove("recording");
+    if (pillLabel) pillLabel.textContent = isTopEdge ? "保存中" : "保存";
   } else {
     el("panel-timer").textContent = "00:00";
     el("tb-timer").textContent = "00:00";
     el("tb-timer").classList.remove("recording");
+    if (pillLabel) pillLabel.textContent = "录屏";
   }
 }
 
@@ -56,7 +62,18 @@ function render(state) {
   tbView.classList.toggle("tb-recording", state.is_recording);
   edgePill.classList.toggle("hidden", !isCollapsed);
   edgePill.classList.toggle("edge-top", s.toolbar_dock_edge === "top");
+  edgePill.classList.toggle("edge-left", s.toolbar_dock_edge === "left");
+  edgePill.classList.toggle("edge-right", s.toolbar_dock_edge === "right");
   edgePill.classList.toggle("recording", state.is_recording);
+  const pillArrow = el("edge-pill-arrow");
+  if (pillArrow) {
+    pillArrow.textContent =
+      s.toolbar_dock_edge === "left"
+        ? "›"
+        : s.toolbar_dock_edge === "right"
+          ? "‹"
+          : "▾";
+  }
 
   const banner = el("ffmpeg-banner");
   if (!state.ffmpeg_available && state.ffmpeg_hint) {

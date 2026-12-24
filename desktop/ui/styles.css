@@ -506,29 +506,59 @@ body.mode-toolbar #panel-view { display: none; }
   width: 100%;
   height: 100%;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
-  background: color-mix(in srgb, var(--surface) 88%, transparent);
+  gap: 3px;
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
   border: 1px solid var(--border);
+  border-radius: 6px;
   cursor: pointer;
+  color: var(--text);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.05;
+  padding: 2px;
 }
 
-.edge-pill-bar {
-  width: 4px;
-  height: 36px;
-  border-radius: 999px;
-  background: var(--muted);
-  opacity: 0.78;
+.edge-pill.edge-top {
+  flex-direction: row;
+  gap: 5px;
+  padding: 0 8px;
 }
 
-.edge-pill.edge-top .edge-pill-bar {
-  width: 36px;
-  height: 4px;
+.edge-pill-icon {
+  width: 11px;
+  height: 11px;
+  color: var(--accent);
+  flex-shrink: 0;
 }
 
-.edge-pill.recording .edge-pill-bar {
-  background: var(--danger);
-  opacity: 1;
+.edge-pill-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  writing-mode: vertical-rl;
+  text-orientation: upright;
+  letter-spacing: 1px;
+}
+
+.edge-pill.edge-top .edge-pill-label {
+  writing-mode: horizontal-tb;
+  letter-spacing: 0.5px;
+  white-space: nowrap;
+}
+
+.edge-pill-arrow {
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1;
+}
+
+.edge-pill.recording .edge-pill-icon,
+.edge-pill.recording .edge-pill-label {
+  color: var(--danger);
   animation: pulse-dot 1.2s ease-in-out infinite;
 }
 
