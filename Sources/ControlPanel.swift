@@ -1,5 +1,6 @@
 import AVFoundation
 import Cocoa
+import QuartzCore
 
 /// 自定义控制窗口：在 `.accessory` 菜单栏应用形态下，macOS WindowServer 会忽略
 /// 标准的 Dock 最小化操作；通过覆写 miniaturize / performMiniaturize 将窗口优雅
@@ -145,6 +146,7 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
     private var hasPositionedOnce = false
     private var isMenuOpen = false
     private var isProgrammaticFrameUpdate = false
+    private var programmaticMoveSeq: UInt64 = 0
     private var collapseTimer: Timer?
     private var moveDebounceTimer: Timer?
     private var lastExpandedFrame: NSRect = .zero
@@ -302,6 +304,8 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
         }
         if isToolbarCollapsed {
             isToolbarCollapsed = false
+            collapsedPillView.isHidden = true
+            restoreToolbarStackIfNeeded()
         }
         if displayMode == .toolbar {
             applyToolbarOrientationStyles()
@@ -317,7 +321,11 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
         }
         collapseTimer?.invalidate()
         collapseTimer = nil
-        isToolbarCollapsed = false
+        if isToolbarCollapsed {
+            isToolbarCollapsed = false
+            collapsedPillView.isHidden = true
+            restoreToolbarStackIfNeeded()
+        }
 
         switch edge {
         case .left, .right:
@@ -349,20 +357,42 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
         collapseTimer?.invalidate()
         collapseTimer = nil
 
+        let targetFrame: NSRect
         if collapsed {
             lastExpandedFrame = window.frame
+            removeToolbarStackForCollapse()
             isToolbarCollapsed = true
-            toolbarStack.isHidden = true
             collapsedPillView.isHidden = false
             updateCollapsedBarAppearance()
+            targetFrame = computeToolbarFrame(forCollapsed: true, reference: lastExpandedFrame)
         } else {
+            let reference = lastExpandedFrame.isEmpty ? window.frame : lastExpandedFrame
             isToolbarCollapsed = false
             collapsedPillView.isHidden = true
-            toolbarStack.isHidden = false
+            restoreToolbarStackIfNeeded()
+            targetFrame = computeToolbarFrame(forCollapsed: false, reference: reference)
+            lastExpandedFrame = targetFrame
         }
 
-        let targetFrame = computeToolbarFrame(forCollapsed: collapsed, reference: isToolbarCollapsed ? lastExpandedFrame : window.frame)
         setWindowFrameProgrammatically(targetFrame, animated: animated)
+    }
+
+    private func removeToolbarStackForCollapse() {
+        NSLayoutConstraint.deactivate([
+            stackLeadingConstraint, stackTrailingConstraint,
+            stackTopConstraint, stackBottomConstraint,
+            stackCenterXConstraint, stackCenterYConstraint
+        ].compactMap { $0 })
+        toolbarStack.isHidden = true
+        toolbarStack.removeFromSuperview()
+    }
+
+    private func restoreToolbarStackIfNeeded() {
+        if toolbarStack.superview == nil {
+            toolbarContentView.addSubview(toolbarStack, positioned: .below, relativeTo: collapsedPillView)
+        }
+        toolbarStack.isHidden = false
+        applyToolbarOrientationStyles()
     }
 
     func toggleToolbarHideFromCapture() {
@@ -460,7 +490,7 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
         moveDebounceTimer = nil
         isToolbarCollapsed = false
         collapsedPillView.isHidden = true
-        toolbarStack.isHidden = false
+        restoreToolbarStackIfNeeded()
 
         let oldFrame = window.frame
         let oldMidX = oldFrame.midX
@@ -470,6 +500,7 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
         switch mode {
         case .panel:
             window.styleMask = [.titled, .closable, .miniaturizable]
+            window.minSize = Self.panelContentSize
             window.isOpaque = true
             window.backgroundColor = .windowBackgroundColor
             window.hasShadow = true
@@ -492,6 +523,7 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
 
         case .toolbar:
             window.styleMask = [.borderless]
+            window.minSize = NSSize(width: 8, height: 8)
             window.isOpaque = false
             window.backgroundColor = .clear
             window.hasShadow = true
@@ -591,16 +623,34 @@ final class ControlPanelController: NSObject, NSWindowDelegate {
     }
 
     private func setWindowFrameProgrammatically(_ frame: NSRect, animated: Bool) {
+        programmaticMoveSeq &+= 1
+        let seq = programmaticMoveSeq
         isProgrammaticFrameUpdate = true
-        window.setFrame(frame, display: true, animate: animated)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-            self?.isProgrammaticFrameUpdate = false
+
+        if animated {
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.16
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                self.window.animator().setFrame(frame, display: true)
+            }, completionHandler: { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+                    guard let self, self.programmaticMoveSeq == seq else { return }
+                    self.isProgrammaticFrameUpdate = false
+                }
+            })
+        } else {
+            window.setFrame(frame, display: true, animate: false)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+                guard let self, self.programmaticMoveSeq == seq else { return }
+                self.isProgrammaticFrameUpdate = false
+            }
         }
     }
 
     private func snapToolbarToNearestEdgeIfNeeded() {
         guard displayMode == .toolbar, !isToolbarCollapsed else { return }
         let frame = window.frame
+        lastExpandedFrame = frame
         let visible = ScreenGeometry.screenContaining(frame).visibleFrame
         let snapThreshold: CGFloat = 28
 

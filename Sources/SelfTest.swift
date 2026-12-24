@@ -219,18 +219,48 @@ enum SelfTest {
         let verticalDockOK = testPanel.toolbarOrientationForTesting == .vertical
             && testPanel.toolbarDockEdgeForTesting == .left
             && testPanel.windowForTesting.frame.width <= 56
-        testPanel.setToolbarCollapsed(true, animated: false)
-        let leftCollapsedOK = testPanel.isToolbarCollapsedForTesting
-            && testPanel.windowForTesting.frame.width <= 16
-        testPanel.setToolbarCollapsed(false, animated: false)
+        let leftInitialMidY = testPanel.windowForTesting.frame.midY
+        var leftNoDriftOK = true
+        for _ in 0..<3 {
+            testPanel.setToolbarCollapsed(true, animated: false)
+            let cf = testPanel.windowForTesting.frame
+            if !testPanel.isToolbarCollapsedForTesting || cf.width > 16 || abs(cf.midY - leftInitialMidY) > 2 {
+                leftNoDriftOK = false
+            }
+            testPanel.setToolbarCollapsed(false, animated: false)
+            let ef = testPanel.windowForTesting.frame
+            if testPanel.isToolbarCollapsedForTesting || ef.width < 40 || abs(ef.midY - leftInitialMidY) > 2 {
+                leftNoDriftOK = false
+            }
+        }
+        let leftCollapsedOK = leftNoDriftOK
         let leftExpandedOK = !testPanel.isToolbarCollapsedForTesting
             && testPanel.windowForTesting.frame.width >= 40
 
         testPanel.dockToolbar(to: .top, persist: false)
-        testPanel.setToolbarCollapsed(true, animated: false)
-        let topCollapsedOK = testPanel.isToolbarCollapsedForTesting
-            && testPanel.windowForTesting.frame.height <= 16
-        testPanel.setToolbarCollapsed(false, animated: false)
+        let visibleTop = (NSScreen.main ?? screen).visibleFrame
+        let topStartX = visibleTop.minX + 260
+        let topStartFrame = NSRect(
+            x: topStartX,
+            y: visibleTop.maxY - testPanel.windowForTesting.frame.height,
+            width: testPanel.windowForTesting.frame.width,
+            height: testPanel.windowForTesting.frame.height
+        )
+        testPanel.windowForTesting.setFrame(topStartFrame, display: false)
+        var topNoDriftOK = true
+        for _ in 0..<3 {
+            testPanel.setToolbarCollapsed(true, animated: false)
+            let cf = testPanel.windowForTesting.frame
+            if !testPanel.isToolbarCollapsedForTesting || cf.width > 92 || cf.height > 16 || abs(cf.midX - topStartFrame.midX) > 2 {
+                topNoDriftOK = false
+            }
+            testPanel.setToolbarCollapsed(false, animated: false)
+            let ef = testPanel.windowForTesting.frame
+            if testPanel.isToolbarCollapsedForTesting || abs(ef.origin.x - topStartFrame.origin.x) > 2 {
+                topNoDriftOK = false
+            }
+        }
+        let topCollapsedOK = topNoDriftOK
         testPanel.dockToolbar(to: .none, persist: false)
 
         testPanel.setDisplayMode(.panel, persist: false)

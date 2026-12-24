@@ -27,6 +27,7 @@ struct AppState {
     toolbar_collapsed: Arc<AtomicBool>,
     programmatic_move: Arc<AtomicBool>,
     move_seq: Arc<AtomicU64>,
+    last_expanded_anchor: Arc<Mutex<Option<(f64, f64)>>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -314,13 +315,31 @@ fn apply_window_mode(app: &AppHandle) {
             let mpos = monitor.position().to_logical::<f64>(scale);
             let msize = monitor.size().to_logical::<f64>(scale);
 
-            let (cur_mid_x, cur_mid_y) = match (win.outer_position(), win.outer_size()) {
-                (Ok(pos), Ok(size)) => {
-                    let lp = pos.to_logical::<f64>(scale);
-                    let ls = size.to_logical::<f64>(scale);
-                    (lp.x + ls.width / 2.0, lp.y + ls.height / 2.0)
+            let (cur_mid_x, cur_mid_y) = {
+                let saved = state.last_expanded_anchor.lock().ok().and_then(|g| *g);
+                if dock_edge != "none" {
+                    if let Some(anchor) = saved {
+                        anchor
+                    } else {
+                        match (win.outer_position(), win.outer_size()) {
+                            (Ok(pos), Ok(size)) => {
+                                let lp = pos.to_logical::<f64>(scale);
+                                let ls = size.to_logical::<f64>(scale);
+                                (lp.x + ls.width / 2.0, lp.y + ls.height / 2.0)
+                            }
+                            _ => (mpos.x + msize.width / 2.0, mpos.y + 48.0),
+                        }
+                    }
+                } else {
+                    match (win.outer_position(), win.outer_size()) {
+                        (Ok(pos), Ok(size)) => {
+                            let lp = pos.to_logical::<f64>(scale);
+                            let ls = size.to_logical::<f64>(scale);
+                            (lp.x + ls.width / 2.0, lp.y + ls.height / 2.0)
+                        }
+                        _ => (mpos.x + msize.width / 2.0, mpos.y + 48.0),
+                    }
                 }
-                _ => (mpos.x + msize.width / 2.0, mpos.y + 48.0),
             };
 
             let mut x = cur_mid_x - w / 2.0;
@@ -333,6 +352,11 @@ fn apply_window_mode(app: &AppHandle) {
             }
             x = x.clamp(mpos.x, (mpos.x + msize.width - w).max(mpos.x));
             y = y.clamp(mpos.y, (mpos.y + msize.height - h).max(mpos.y));
+            if !should_collapse {
+                if let Ok(mut g) = state.last_expanded_anchor.lock() {
+                    *g = Some((x + w / 2.0, y + h / 2.0));
+                }
+            }
             let _ = win.set_position(LogicalPosition::new(x, y));
         }
     } else {
@@ -378,6 +402,10 @@ fn snap_toolbar_if_near_edge(app: &AppHandle) {
     let msize = monitor.size().to_logical::<f64>(scale);
     let lp = pos.to_logical::<f64>(scale);
     let ls = size.to_logical::<f64>(scale);
+
+    if let Ok(mut g) = state.last_expanded_anchor.lock() {
+        *g = Some((lp.x + ls.width / 2.0, lp.y + ls.height / 2.0));
+    }
 
     let snap_threshold = 28.0;
     let new_dock = if lp.x <= mpos.x + snap_threshold {
@@ -464,11 +492,27 @@ fn set_toolbar_collapsed(app: AppHandle, collapsed: bool) {
             return;
         }
     }
-    let prev = state.toolbar_collapsed.swap(collapsed, Ordering::Relaxed);
-    if prev != collapsed {
-        apply_window_mode(&app);
-        emit_state(&app);
+    let currently_collapsed = state.toolbar_collapsed.load(Ordering::Relaxed);
+    if currently_collapsed == collapsed {
+        return;
     }
+    if collapsed {
+        if let Some(win) = app.get_webview_window("main") {
+            if let (Ok(Some(monitor)), Ok(pos), Ok(size)) =
+                (win.current_monitor(), win.outer_position(), win.outer_size())
+            {
+                let scale = monitor.scale_factor();
+                let lp = pos.to_logical::<f64>(scale);
+                let ls = size.to_logical::<f64>(scale);
+                if let Ok(mut g) = state.last_expanded_anchor.lock() {
+                    *g = Some((lp.x + ls.width / 2.0, lp.y + ls.height / 2.0));
+                }
+            }
+        }
+    }
+    state.toolbar_collapsed.store(collapsed, Ordering::Relaxed);
+    apply_window_mode(&app);
+    emit_state(&app);
 }
 
 #[tauri::command]
@@ -1278,6 +1322,7 @@ pub fn run() {
         toolbar_collapsed: Arc::new(AtomicBool::new(false)),
         programmatic_move: Arc::new(AtomicBool::new(false)),
         move_seq: Arc::new(AtomicU64::new(0)),
+        last_expanded_anchor: Arc::new(Mutex::new(None)),
     };
 
     tauri::Builder::default()
